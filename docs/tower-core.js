@@ -94,7 +94,7 @@ function parse(text,name,options={}) {
   const info=inspect(text,name),h=info.header;
   const variable=options.variable||info.variables[0],rad=options.radiation||info.radiation[0],other=options.secondVariable||'';
   if(!info.variables.includes(variable)||!info.radiation.includes(rad)||(other&&!info.variables.includes(other))||other===variable)throw Error('Selected fields are not available or duplicated.');
-  const leFields=['LE_CORR','LE_F_MDS','LE_F','LE'].filter(k=>h.includes(k)),leUsed=new Set();
+  const leFields=(info.quanterra?['LE_CORR','LATENT_HEAT_FLUX','LE_F_MDS','LE_F','LE']:['LE_CORR','LE_F_MDS','LE_F','LE']).filter(k=>h.includes(k)),leUsed=new Set();
   const gi=h.indexOf(variable),ri=h.indexOf(rad),oi=h.indexOf(other),mi=h.indexOf('MIDPOINT_DATETIME'),si=h.indexOf('TIMESTAMP_START'),ei=h.indexOf('TIMESTAMP_END');
   const rqi=h.indexOf(rad+'_QC'),nqi=h.indexOf('NEE_VUT_REF_QC');
   const weather=weatherTools.create(h,options.weather,rad,num,info.quanterra);
