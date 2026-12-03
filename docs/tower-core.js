@@ -146,6 +146,76 @@ function archiveRead(bytes,name,zip) {
   for(const [key,value] of Object.entries(extracted)){if(key===name)text=value;else files[key]=decoder.decode(value);}
   return {text,files};
 }
+const neonCoordinates={"ABBY":[45.762439,-122.33032],"BARR":[71.28241,-156.61936],"BART":[44.063889,-71.287375],"BLAN":[39.033698,-78.041788],"BONA":[65.15401,-147.50258],"CLBJ":[33.40123,-97.57],"CPER":[40.815536,-104.74559],"DCFS":[47.16165,-99.10656],"DEJU":[63.88112,-145.75136],"DELA":[32.541727,-87.803877],"DSNY":[28.12505,-81.43619],"GRSM":[35.68896,-83.50195],"GUAN":[17.96955,-66.8687],"HARV":[42.53691,-72.17265],"HEAL":[63.875798,-149.21335],"JERC":[31.194839,-84.468623],"JORN":[32.590694,-106.84254],"KONA":[39.110446,-96.612935],"KONZ":[39.100774,-96.563075],"LAJA":[18.021261,-67.076889],"LENO":[31.853861,-88.161181],"MLBS":[37.378314,-80.524847],"MOAB":[38.248283,-109.38827],"NIWO":[40.05425,-105.58237],"NOGP":[46.76972,-100.91535],"OAES":[35.410599,-99.058779],"ONAQ":[40.177599,-112.45245],"ORNL":[35.964128,-84.282588],"OSBS":[29.689282,-81.993431],"PUUM":[19.55309,-155.31731],"RMNP":[40.275903,-105.54596],"SCBI":[38.892925,-78.139494],"SERC":[38.890131,-76.560014],"SJER":[37.10878,-119.73228],"SOAP":[37.03337,-119.26219],"SRER":[31.91068,-110.83549],"STEI":[45.50894,-89.58637],"STER":[40.461894,-103.02929],"TALL":[32.95047,-87.393259],"TEAK":[37.00583,-119.00602],"TOOL":[68.66109,-149.37047],"TREE":[45.49369,-89.58571],"UKFS":[39.040431,-95.19215],"UNDE":[46.23391,-89.537254],"WOOD":[47.1282,-99.241334],"WREF":[45.82049,-121.95191],"YELL":[44.95348,-110.53914]};
+const neonStats=['tJ','swEqJ','lwAirEqJ','lwEqJ','alphaN'];
+function neonMetadata(site) {
+  const coordinates=neonCoordinates[site]||[null,null];
+  return {site,latitude:coordinates[0],longitude:coordinates[1]};
+}
+function neonRows(source,required) {
+  const records=csv(source), header=records.next().value||[];
+  if(!required.every(k=>header.includes(k)))throw Error('NEON CSV lacks required columns: '+required.filter(k=>!header.includes(k)).join(', '));
+  let previous;
+  return {header,*[Symbol.iterator](){
+    for(const row of records) {
+      if(row.every(value=>!value.trim()))continue;
+      const time=timestamp(row[0].replace(/(?:\+00:00|Z)$/,''));
+      if(time%1800000!==0 || (previous!==undefined && time<=previous))throw Error('NEON CSV requires ordered, unique half-hour timestamps.');
+      previous=time;
+      yield {time,row};
+    }
+  }};
+}
+function parseNeon(partition,meteorology,filename,site,options={}) {
+  const met=neonRows(meteorology,['SolarRadIn','AirTemperature','RH']);
+  const flux=neonRows(partition,['ET']);
+  const rawField=flux.header.find(k=>/^T(cea|cec|cecw|fvs|rea)$/.test(k));
+  const tField=rawField && (options.gapFilled?rawField+'_xgb':rawField);
+  if(!tField || !flux.header.includes(tField))throw Error('Select a NEON partition CSV with the requested transpiration column.');
+  const index=met.header.indexOf('SolarRadIn'), temp=met.header.indexOf('AirTemperature'), humidity=met.header.indexOf('RH');
+  const tIndex=flux.header.indexOf(tField), etIndex=flux.header.indexOf('ET');
+  const metIterator=met[Symbol.iterator](), daily=[];
+  let weather=metIterator.next(), lastDate='', d;
+  for(const {time,row} of flux) {
+    while(!weather.done && weather.value.time<time)weather=metIterator.next();
+    const metRow=!weather.done && weather.value.time===time?weather.value.row:[];
+    const date=new Date(time).toISOString().slice(0,10);
+    if(date!==lastDate){
+      d={date,sum:0,n:0,secondSum:0,secondN:0,daylight:0,total:0,unknownLight:0,absent:0,
+        leSum:0,leN:0,tJ:0,swEqJ:0,lwAirEqJ:0,lwEqJ:0,alphaN:0};
+      daily.push(d);lastDate=date;
+    }
+    d.total++;
+    const et=num(row[etIndex]), sw=num(metRow[index]);
+    if(Number.isFinite(et)){d.leSum+=et;d.leN++;}
+    if(!Number.isFinite(sw)){d.unknownLight++;continue;}
+    if(sw<=0)continue;
+    d.daylight++;
+    const t=num(row[tIndex]), ta=num(metRow[temp]), rh=num(metRow[humidity]);
+    if(![t,ta,rh].every(Number.isFinite)||ta<=-100||rh<0||rh>100)continue;
+    const es=.61121*Math.exp(17.502*ta/(ta+240.97));
+    const slope=17.502*240.97*es/(ta+240.97)**2;
+    const equilibrium=slope/(slope+.066), kelvin=ta+273.15;
+    const emAir=1.31*(10*es*rh/100/kelvin)**(1/7);
+    const lw=5.67e-8*kelvin**4;
+    d.tJ+=t*1800;
+    d.swEqJ+=equilibrium*sw*1800;
+    d.lwAirEqJ+=equilibrium*lw*emAir*1800;
+    d.lwEqJ+=equilibrium*lw*1800;
+    d.alphaN++;
+  }
+  const usable=daily.filter(r=>r.alphaN);
+  if(!usable.length)throw Error('No daytime transpiration intervals matched NEON shortwave, temperature and RH.');
+  const coordinates=neonMetadata(site), meta=options.metadata||{};
+  const result={...coordinates,...meta,site:meta.site||coordinates.site,latitude:meta.latitude??coordinates.latitude,
+    longitude:meta.longitude??coordinates.longitude,version:3,units:'micromol/m2/s',
+    filter:'INCOMING_SHORTWAVE_RADIATION > 0',start:usable[0].date,end:usable.at(-1).date,
+    gppVariable:'',secondVariable:'',radiationVariable:'SolarRadIn',intervalMinutes:30,leVariable:'ET',
+    transpirationVariable:tField,provenance:{filename,citation:meta.citation||'',productId:meta.productId||'',
+      qualityNote:'NEON partitioned transpiration on matched daytime meteorology intervals. UTC dates. No GPP field.'},daily};
+  result.months=monthly(result,daily[0].date,daily.at(-1).date);
+  return result;
+}
 function restoreSummary(text) {
   const d=JSON.parse(text);
   if(d.version!==3||d.units!=='micromol/m2/s'||d.filter!=='INCOMING_SHORTWAVE_RADIATION > 0'||!Array.isArray(d.daily)||!d.daily.length||d.daily.length>40000)throw Error('Select a saved version 3 ACCLIM summary JSON.');
@@ -154,23 +224,25 @@ function restoreSummary(text) {
   for(const r of d.daily){
     if(!/^\d{4}-\d{2}-\d{2}$/.test(r.date)||!Number.isFinite(Date.parse(r.date))||new Date(r.date).toISOString().slice(0,10)!==r.date||seen.has(r.date))throw Error('Invalid or duplicate summary date.');
     seen.add(r.date);
+    if(d.transpirationVariable&&(!neonStats.every(k=>Number.isFinite(r[k]))||!Number.isInteger(r.alphaN)||r.alphaN<0||r.alphaN>r.daylight))throw Error('Invalid NEON transpiration summary.');
     if(d.leVariable&&(!Number.isFinite(r.leSum)||!Number.isInteger(r.leN)||r.leN<0||r.leN>r.total||(!r.leN&&r.leSum!==0)))throw Error('Invalid tower LE summary.');
     for(const k of ['n','secondN','daylight','total','unknownLight','absent'])if(!Number.isInteger(r[k])||r[k]<0)throw Error('Invalid summary coverage.');
     if(!Number.isFinite(r.sum)||!Number.isFinite(r.secondSum)||r.n>r.daylight||r.secondN>r.daylight||r.daylight+r.unknownLight>r.total||(!r.n&&r.sum!==0)||(!r.secondN&&r.secondSum!==0))throw Error('Inconsistent summary coverage.');
   }
   for(const [k,limit] of [['latitude',90],['longitude',180]])if(d[k]!==null&&(!Number.isFinite(d[k])||Math.abs(d[k])>limit))throw Error('Invalid '+k);
   d.daily.sort((a,b)=>a.date.localeCompare(b.date));
-  const valid=d.daily.filter(r=>r.n||r.secondN);if(!valid.length)throw Error('No valid daytime GPP.');
+  const valid=d.daily.filter(r=>r.n||r.secondN||(d.transpirationVariable&&r.alphaN));if(!valid.length)throw Error('No valid daytime GPP or matched transpiration.');
   d.site=String(d.site||'Tower');d.start=valid[0].date;d.end=valid.at(-1).date;
   d.months=monthly(d,d.daily[0].date,d.daily.at(-1).date);return d;
 }
 function transferSummary(data,start,end,cadence){
   weatherTools.validateRange(start,end);
-  const daily=data.daily.filter(r=>r.date>=start&&r.date<=end).map(r=>Object.fromEntries(['date','sum','n','secondSum','secondN','daylight','total','unknownLight','absent','leSum','leN'].map(k=>[k,r[k]])));
-  if(!daily.some(r=>r.n||r.secondN))throw Error('No valid daytime GPP in the selected date range.');
+  const fields=['date','sum','n','secondSum','secondN','daylight','total','unknownLight','absent','leSum','leN'].concat(data.transpirationVariable?neonStats:[]);
+  const daily=data.daily.filter(r=>r.date>=start&&r.date<=end).map(r=>Object.fromEntries(fields.map(k=>[k,r[k]])));
+  if(!daily.some(r=>r.n||r.secondN||(data.transpirationVariable&&r.alphaN)))throw Error('No valid daytime GPP or matched transpiration in the selected date range.');
   const first=data.daily[0].date,last=data.daily[data.daily.length-1].date;
   if(start<first||end>last)throw Error('Choose dates within the loaded record: '+first+' to '+last+'.');
-  const out={};for(const k of ['version','site','latitude','longitude','units','filter','gppVariable','secondVariable','radiationVariable','intervalMinutes','provenance','leVariable'])out[k]=data[k];
+  const out={};for(const k of ['version','site','latitude','longitude','units','filter','gppVariable','secondVariable','radiationVariable','intervalMinutes','provenance','leVariable','transpirationVariable'])out[k]=data[k];
   if(data.weather){
     cadence=cadence||(Array.isArray(data.weather.daily)?'daily':'monthly');
     const periods=weatherTools.periods(data.weather,cadence,start,end,data.intervalMinutes);
@@ -180,6 +252,6 @@ function transferSummary(data,start,end,cadence){
   }
   out.daily=daily;out.start=start;out.end=end;return out;
 }
-const api={restoreSummary,transferSummary,csv,num,timestamp,inspect,metadata,monthly,parse,archiveList,fluxFiles,archiveRead};
+const api={parseNeon,neonMetadata,restoreSummary,transferSummary,csv,num,timestamp,inspect,metadata,monthly,parse,archiveList,fluxFiles,archiveRead};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.TowerCore=api;
 })(typeof self!=='undefined'?self:globalThis);
