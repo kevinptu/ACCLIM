@@ -147,7 +147,7 @@ function archiveRead(bytes,name,zip) {
   return {text,files};
 }
 const neonCoordinates={"ABBY":[45.762439,-122.33032],"BARR":[71.28241,-156.61936],"BART":[44.063889,-71.287375],"BLAN":[39.033698,-78.041788],"BONA":[65.15401,-147.50258],"CLBJ":[33.40123,-97.57],"CPER":[40.815536,-104.74559],"DCFS":[47.16165,-99.10656],"DEJU":[63.88112,-145.75136],"DELA":[32.541727,-87.803877],"DSNY":[28.12505,-81.43619],"GRSM":[35.68896,-83.50195],"GUAN":[17.96955,-66.8687],"HARV":[42.53691,-72.17265],"HEAL":[63.875798,-149.21335],"JERC":[31.194839,-84.468623],"JORN":[32.590694,-106.84254],"KONA":[39.110446,-96.612935],"KONZ":[39.100774,-96.563075],"LAJA":[18.021261,-67.076889],"LENO":[31.853861,-88.161181],"MLBS":[37.378314,-80.524847],"MOAB":[38.248283,-109.38827],"NIWO":[40.05425,-105.58237],"NOGP":[46.76972,-100.91535],"OAES":[35.410599,-99.058779],"ONAQ":[40.177599,-112.45245],"ORNL":[35.964128,-84.282588],"OSBS":[29.689282,-81.993431],"PUUM":[19.55309,-155.31731],"RMNP":[40.275903,-105.54596],"SCBI":[38.892925,-78.139494],"SERC":[38.890131,-76.560014],"SJER":[37.10878,-119.73228],"SOAP":[37.03337,-119.26219],"SRER":[31.91068,-110.83549],"STEI":[45.50894,-89.58637],"STER":[40.461894,-103.02929],"TALL":[32.95047,-87.393259],"TEAK":[37.00583,-119.00602],"TOOL":[68.66109,-149.37047],"TREE":[45.49369,-89.58571],"UKFS":[39.040431,-95.19215],"UNDE":[46.23391,-89.537254],"WOOD":[47.1282,-99.241334],"WREF":[45.82049,-121.95191],"YELL":[44.95348,-110.53914]};
-const neonStats=['tJ','swEqJ','lwAirEqJ','lwEqJ','alphaN','neonTSum','neonTN','neonESum','neonEN','heatTJ','heatEqJ','heatN'];
+const neonStats=['tJ','swEqJ','lwAirEqJ','lwEqJ','alphaN','neonTSum','neonTN','neonESum','neonEN','heatTJ','heatEqJ','heatN','ravSum','ravLeSum','ravN'];
 function neonMetadata(site) {
   const coordinates=neonCoordinates[site]||[null,null];
   return {site,latitude:coordinates[0],longitude:coordinates[1]};
@@ -176,15 +176,33 @@ function parseNeon(partition,meteorology,filename,site,options={}) {
   const tIndex=flux.header.indexOf(tField), etIndex=flux.header.indexOf('ET');
   const pxField='P'+rawField.slice(1), pxIndex=flux.header.indexOf(pxField);
   const eIndex=flux.header.indexOf(tField.replace(/^T/,'E')), heatIndex=met.header.indexOf('fluxTemp');
+  const pressure=options.stationPressureKPa;
+  if(pressure!=null&&(!Number.isFinite(pressure)||pressure<=0||pressure>110))throw Error('Enter station pressure in kPa.');
+  const pressureIndex=met.header.indexOf('AirPressure_kPa');
+  const seaLevelPressure=101.3125;
+  const pa=pressure!=null?'User override: '+pressure+' kPa':
+    pressureIndex>=0?'AirPressure_kPa or 101.3125 kPa fallback':'Sea-level default: 101.3125 kPa';
+  const weather=weatherTools.create(met.header.concat(pa),
+    {ta:'AirTemperature',humidity:'RH',rain:met.header.includes('Rain')?'Rain':'',pa,le:'',h:''},'SolarRadIn',num,false);
   const metIterator=met[Symbol.iterator](), daily=[];
-  let weather=metIterator.next(), lastDate='', d;
+  function nextWeather(){
+    const entry=metIterator.next();
+    if(!entry.done){
+      const {time,row}=entry.value;
+      const measured=num(row[pressureIndex]);
+      const station=pressure??(measured>0&&measured<=110?measured:seaLevelPressure);
+      weather.add(new Date(time).toISOString().slice(0,10),row.concat(String(station)));
+    }
+    return entry;
+  }
+  let metEntry=nextWeather(), lastDate='', d;
   for(const {time,row} of flux) {
-    while(!weather.done && weather.value.time<time)weather=metIterator.next();
-    const metRow=!weather.done && weather.value.time===time?weather.value.row:[];
+    while(!metEntry.done && metEntry.value.time<time)metEntry=nextWeather();
+    const metRow=!metEntry.done && metEntry.value.time===time?metEntry.value.row:[];
     const date=new Date(time).toISOString().slice(0,10);
     if(date!==lastDate){
       d={date,sum:0,n:0,secondSum:0,secondN:0,daylight:0,total:0,unknownLight:0,absent:0,
-        leSum:0,leN:0,tJ:0,swEqJ:0,lwAirEqJ:0,lwEqJ:0,alphaN:0,neonTSum:0,neonTN:0,neonESum:0,neonEN:0,heatTJ:0,heatEqJ:0,heatN:0};
+        leSum:0,leN:0,tJ:0,swEqJ:0,lwAirEqJ:0,lwEqJ:0,alphaN:0,neonTSum:0,neonTN:0,neonESum:0,neonEN:0,heatTJ:0,heatEqJ:0,heatN:0,ravSum:0,ravLeSum:0,ravN:0};
       daily.push(d);lastDate=date;
     }
     d.total++;
@@ -195,6 +213,12 @@ function parseNeon(partition,meteorology,filename,site,options={}) {
     if(!Number.isFinite(sw)){d.unknownLight++;continue;}
     if(sw<=0)continue;
     d.daylight++;
+    const heat=heatIndex<0?NaN:num(metRow[heatIndex]);
+    if([heat,t,e].every(Number.isFinite)){
+      d.ravSum+=heat+t+e;
+      d.ravLeSum+=t+e;
+      d.ravN++;
+    }
     // NEON uptake is negative mg CO2. ACCLIM GPP uses positive uptake in µmol CO2.
     const px=pxIndex<0?NaN:num(row[pxIndex]);
     if(Number.isFinite(px)){d.sum+=-px*1.1*1000/44.01;d.n++;}
@@ -203,7 +227,6 @@ function parseNeon(partition,meteorology,filename,site,options={}) {
     const es=.61121*Math.exp(17.502*ta/(ta+240.97));
     const slope=17.502*240.97*es/(ta+240.97)**2;
     const equilibrium=slope/(slope+.066), kelvin=ta+273.15;
-    const heat=heatIndex<0?NaN:num(metRow[heatIndex]);
     if(Number.isFinite(heat)&&Number.isFinite(et)){
       d.heatTJ+=t*1800;
       d.heatEqJ+=equilibrium*(heat+et)*1800;
@@ -218,6 +241,7 @@ function parseNeon(partition,meteorology,filename,site,options={}) {
     d.lwEqJ+=equilibrium*lw*1800;
     d.alphaN++;
   }
+  while(!metEntry.done)metEntry=nextWeather();
   const usable=daily.filter(r=>r.alphaN||r.n||r.heatN);
   if(!usable.length)throw Error('No usable daytime NEON photosynthesis or matched transpiration.');
   const hasGpp=usable.some(r=>r.n);
@@ -228,6 +252,10 @@ function parseNeon(partition,meteorology,filename,site,options={}) {
     gppVariable:hasGpp?'GPP estimate (1.1 × '+pxField+' uptake)':'',secondVariable:'',radiationVariable:'SolarRadIn',intervalMinutes:30,leVariable:'ET',
     transpirationVariable:tField,provenance:{filename,citation:meta.citation||'',productId:meta.productId||'',
       qualityNote:'NEON partitioned transpiration on matched daytime meteorology intervals. UTC dates. '+(hasGpp?'GPP = 1.1 × net photosynthetic uptake from '+pxField+' with 10% leaf respiration. Converted from negative uptake in mg CO2 to positive uptake in µmol CO2.':'No usable photosynthesis.')},daily};
+  result.weather=weather.finish(1800000);
+  result.weather.energyBasis='Separate net radiation selection';
+  for(const row of result.weather.daily.concat(result.weather.months))
+    row.complete=['ta','sw','ea','pa','rain'].every(k=>row.counts[k]===row.expected);
   result.months=monthly(result,daily[0].date,daily.at(-1).date);
   return result;
 }
@@ -263,6 +291,7 @@ function transferSummary(data,start,end,cadence){
     const periods=weatherTools.periods(data.weather,cadence,start,end,data.intervalMinutes);
     out.weather={version:data.weather.version,energyBasis:data.weather.energyBasis,source:data.weather.source,
       policy:'complete_calendar_period',units:{...data.weather.units,precip:'mm/period'},cadence,periods,
+      daily:data.transpirationVariable&&data.weather.daily?data.weather.daily.filter(r=>r.date>=start&&r.date<=end):undefined,
       months:data.weather.months.filter(m=>m.month>=start.slice(0,7)&&m.month<=end.slice(0,7))};
   }
   out.daily=daily;out.start=start;out.end=end;return out;
