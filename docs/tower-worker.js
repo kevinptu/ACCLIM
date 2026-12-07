@@ -1,6 +1,8 @@
-importScripts('vendor/fflate-0.8.2.js','tower-weather.js','tower-core.js?v=neon-components-v7');
+'use strict';
+// Share archive and CSV handling between the hosted worker and file:// mode.
+function createTowerMessageHandler(emit){
 let bytes=null,text=null,name='',neon=null;
-self.onmessage=async function(event){const m=event.data;const send=value=>postMessage({...value,request:m.request});try{
+return async function(m){const send=value=>emit({...value,request:m.request});try{
  if(m.action==='open'){neon=null;const f=m.file;bytes=null;text=null;name=f.name;if(f.size>600000000)throw Error('Limit: 600 MB input. Extract a smaller CSV.');if(/\.zip$/i.test(name)){bytes=new Uint8Array(await f.arrayBuffer());const files=TowerCore.fluxFiles(TowerCore.archiveList(bytes,fflate));if(!files.length)throw Error('No FLUXMET/FULLSET/SUBSET HH/HR CSV found.');send({type:'files',files});}else{text=new Uint8Array(await f.arrayBuffer());send({type:'fields',info:TowerCore.inspect(text,name)});}}
  if(m.action==='openNeon'){
   const files=m.files, met=files.filter(f=>f.name==='MeteorologicalVariables.csv');
@@ -19,3 +21,9 @@ self.onmessage=async function(event){const m=event.data;const send=value=>postMe
  if(m.action==='choose'){name=m.name;const r=TowerCore.archiveRead(bytes,name,fflate);text=r.text;const info=TowerCore.inspect(text,name);send({type:'fields',info,meta:TowerCore.metadata(r.files,info.site)});}
  if(m.action==='parse'){if(text===null)throw Error('Choose a file first.');send({type:'result',data:TowerCore.parse(text,name,m.options)});}
  }catch(e){send({type:'error',message:e.message});}};
+}
+if(typeof importScripts==='function'){
+  importScripts('vendor/fflate-0.8.2.js','tower-weather.js','tower-core.js?v=daily-flux-csv-v1');
+  const handle=createTowerMessageHandler(message=>postMessage(message));
+  self.onmessage=event=>handle(event.data);
+}

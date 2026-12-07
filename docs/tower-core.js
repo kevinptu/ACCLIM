@@ -35,6 +35,9 @@ function timestamp(value) {
   // UTC arithmetic preserves the supplied local clock; no timezone/DST conversion.
   return t;
 }
+function fluxnetTimestampUTC(value,utcOffsetHours) {
+  return timestamp(value)-(utcOffsetHours??0)*3600000;
+}
 function inspect(text,name) {
   let pre=[],header=null;
   for(const row of csv(text)) {
@@ -52,7 +55,7 @@ function inspect(text,name) {
   return {weatherOptions:weatherTools.options(header),header,variables,radiation,quanterra:header.includes('MIDPOINT_DATETIME'),site:site?site[1].trim():id?id[1]:name,latitude:coord('Latitude',90),longitude:coord('Longitude',180)};
 }
 function metadata(files,site) {
-  const result={site,latitude:null,longitude:null,citation:'',productId:'',sourceFiles:[]};
+  const result={site,latitude:null,longitude:null,utcOffsetHours:null,citation:'',productId:'',sourceFiles:[]};
   // Accept a Shuttle snapshot/manifest row only when its site ID matches.
   for(const [name,text] of Object.entries(files||{})) {
     if(text.length>5000000)continue;
@@ -62,6 +65,8 @@ function metadata(files,site) {
       if(si>=0)for(const row of rows)if(row[si]===site){
         function val(k){return row[h.indexOf(k)];}
         const lat=num(val('location_lat')),lon=num(val('location_long'));
+        const offset=num(val('utc_offset')??val('UTC_OFFSET'));
+        if(Number.isFinite(offset)&&offset>=-12&&offset<=14)result.utcOffsetHours=offset;
         if(Number.isFinite(lat))result.latitude=lat;if(Number.isFinite(lon))result.longitude=lon;
         result.citation=val('product_citation')||result.citation;result.productId=val('product_id')||result.productId;result.sourceFiles.push(name);
       }
@@ -72,6 +77,13 @@ function metadata(files,site) {
         if(sid<0&&!name.includes(site))continue;
         if(row[vi]==='LOCATION_LAT')result.latitude=num(row[di]);
         if(row[vi]==='LOCATION_LONG')result.longitude=num(row[di]);
+        if(row[vi]==='UTC_OFFSET'){
+          const offset=num(row[di]);
+          if(Number.isFinite(offset)&&offset>=-12&&offset<=14){
+            result.utcOffsetHours=offset;
+            if(!result.sourceFiles.includes(name))result.sourceFiles.push(name);
+          }
+        }
         if(row[vi]==='PRODUCT_CITATION')result.citation=row[di];
         if(row[vi]==='PRODUCT_ID'||row[vi]==='DOI')result.productId=row[di];
       }
@@ -92,6 +104,10 @@ function monthly(data,start,end) {
 }
 function parse(text,name,options={}) {
   const info=inspect(text,name),h=info.header;
+  const meta=options.metadata||{};
+  const utcOffsetHours=info.quanterra?null:meta.utcOffsetHours??null;
+  if(utcOffsetHours!==null&&(!Number.isFinite(utcOffsetHours)||utcOffsetHours < -12||utcOffsetHours > 14))
+    throw Error('Enter the FLUXNET UTC offset in hours, from -12 to +14.');
   const variable=options.variable||info.variables[0],rad=options.radiation||info.radiation[0],other=options.secondVariable||'';
   if(!info.variables.includes(variable)||!info.radiation.includes(rad)||(other&&!info.variables.includes(other))||other===variable)throw Error('Selected fields are not available or duplicated.');
   const leFields=(info.quanterra?['LE_CORR','LATENT_HEAT_FLUX','LE_F_MDS','LE_F','LE']:['LE_CORR','LE_F_MDS','LE_F','LE']).filter(k=>h.includes(k)),leUsed=new Set();
@@ -107,7 +123,7 @@ function parse(text,name,options={}) {
     if(row.length!==h.length)throw Error('CSV row has a different number of columns than the header.');
     let t,dt;
     if(info.quanterra){t=timestamp(row[mi]);const a=h.indexOf('STARTING_DATETIME'),b=h.indexOf('ENDING_DATETIME');if(a>=0&&b>=0)dt=timestamp(row[b])-timestamp(row[a]);}
-    else{const a=timestamp(row[si]),b=timestamp(row[ei]);dt=b-a;t=(a+b)/2;}
+    else{const a=fluxnetTimestampUTC(row[si],utcOffsetHours),b=fluxnetTimestampUTC(row[ei],utcOffsetHours);dt=b-a;t=(a+b)/2;}
     if(dt!=null){if(dt!==1800000&&dt!==3600000)throw Error('Only 30- or 60-minute intervals are supported.');if(interval&&interval!==dt)throw Error('Mixed interval lengths: split the file before import.');interval=dt;}
     if(seen.has(t))throw Error('Duplicate timestamp: '+new Date(t).toISOString());seen.add(t);
     if(previous!==null&&t<previous)throw Error('Timestamps must be sorted.');
@@ -125,8 +141,9 @@ function parse(text,name,options={}) {
   }
   if(!interval)throw Error('Cannot establish a subdaily 30/60-minute cadence.');
   if(!validStart)throw Error('No valid daytime GPP in the selected field(s).');
-  const meta=options.metadata||{};
-  const result={version:3,site:meta.site||info.site,latitude:meta.latitude??info.latitude,longitude:meta.longitude??info.longitude,start:validStart,end:validEnd,units:'micromol/m2/s',filter:'INCOMING_SHORTWAVE_RADIATION > 0',gppVariable:variable,secondVariable:other,radiationVariable:rad,intervalMinutes:interval/60000,provenance:{filename:name,citation:meta.citation||'',productId:meta.productId||'',qualityNote:'All finite GPP retained, including gap-filled and negative values. NEE QC is not a direct GPP quality flag.'},daily:Object.values(days).sort((a,b)=>a.date.localeCompare(b.date))};
+  const result={version:3,site:meta.site||info.site,latitude:meta.latitude??info.latitude,longitude:meta.longitude??info.longitude,start:validStart,end:validEnd,units:'micromol/m2/s',filter:'INCOMING_SHORTWAVE_RADIATION > 0',gppVariable:variable,secondVariable:other,radiationVariable:rad,intervalMinutes:interval/60000,provenance:{filename:name,citation:meta.citation||'',productId:meta.productId||'',utcOffsetHours,
+      dateBasis:info.quanterra?'source clock':utcOffsetHours===null?'source clock (UTC offset unavailable)':'UTC',
+      qualityNote:'All finite GPP retained, including gap-filled and negative values. NEE QC is not a direct GPP quality flag.'},daily:Object.values(days).sort((a,b)=>a.date.localeCompare(b.date))};
   result.leVariable=leFields.filter(k=>leUsed.has(k)).join(' → ');
   result.weather=weather.finish(interval);
   result.months=monthly(result,result.daily[0].date,result.daily.at(-1).date);return result;
@@ -296,6 +313,24 @@ function transferSummary(data,start,end,cadence){
   }
   out.daily=daily;out.start=start;out.end=end;return out;
 }
-const api={parseNeon,neonMetadata,restoreSummary,transferSummary,csv,num,timestamp,inspect,metadata,monthly,parse,archiveList,fluxFiles,archiveRead};
+function dailyFluxCsv(data){
+  const header=['site_id','date','tower_gpp_daytime','tower_gpp_secondary_daytime',
+    'tower_et_mm_day','tower_t_mm_day','tower_e_mm_day','gpp_count','secondary_gpp_count',
+    'le_count','t_count','e_count','expected_intervals','date_basis','gpp_source',
+    'secondary_gpp_source','le_source'];
+  const mean=(sum,count)=>count>0&&Number.isFinite(sum)?sum/count:null;
+  const mmPerDay=(sum,count)=>count>0&&Number.isFinite(sum)?sum/count*86400/2450000:null;
+  const expected=data.intervalMinutes>0?1440/data.intervalMinutes:null;
+  const rows=data.daily.map(r=>[data.site,r.date,mean(r.sum,r.n),mean(r.secondSum,r.secondN),
+    mmPerDay(r.leSum,r.leN),mmPerDay(r.neonTSum,r.neonTN),mmPerDay(r.neonESum,r.neonEN),
+    r.n,r.secondN,r.leN,r.neonTN,r.neonEN,expected,data.provenance?.dateBasis,
+    data.gppVariable,data.secondVariable,data.leVariable]);
+  const escape=value=>{
+    const field=String(value??'');
+    return /[",\r\n]/.test(field)?'"'+field.replace(/"/g,'""')+'"':field;
+  };
+  return [header,...rows].map(row=>row.map(escape).join(',')).join('\r\n')+'\r\n';
+}
+const api={dailyFluxCsv,parseNeon,neonMetadata,restoreSummary,transferSummary,csv,num,timestamp,fluxnetTimestampUTC,inspect,metadata,monthly,parse,archiveList,fluxFiles,archiveRead};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.TowerCore=api;
 })(typeof self!=='undefined'?self:globalThis);
