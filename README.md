@@ -2,7 +2,7 @@
 
 **Assimilation Capacity Coordinates with Light Interception Model**
 
-ACCLIM estimates how much carbon an ecosystem takes up through photosynthesis and how much water it returns to the atmosphere. It combines satellite observations of vegetation with weather and a model of how incoming light and available energy are shared between the canopy and soil. Developed by Kevin Tu.
+ACCLIM estimates how much carbon an ecosystem takes up through photosynthesis and how much water is returned to the atmosphere by dynamically adjusting photosynthetic capacity and maximum transpiration to sunlight capture by green canopy fraction. It combines satellite observations of vegetation with weather and a model of how incoming light and available energy are shared between the canopy and soil. Developed by Kevin Tu.
 
 ## How the model works
 
