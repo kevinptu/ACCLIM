@@ -2,7 +2,7 @@
 
 Assimilation Capacity Coordinates with Light Interception Model
 
-Satellite remote sensing of photosynthesis and evapotranspiration, developed by Kevin Tu.
+Satellite remote sensing of photosynthesis and evapotranspiration based on a coupled carbon-water dynamic physiology approach with acclimation, developed by Kevin Tu.
 
 ## Code
 
