@@ -39,3 +39,9 @@ Run `node --check gee/Acclim_v2_shapefile.js` and `node tests/source_depth.cjs`.
 ## Tower comparisons and FLUXNET Shuttle
 
 Use the [tower importer](https://kevinptu.github.io/ACCLIM/tower-csv-importer.html) for Quanterra CSVs or FLUXNET ZIP/subdaily CSV files. The app-wide Daily/Weekly/Monthly Timestep selection applies to model inputs, calculations, tower comparisons, charts, and exports. Means retain all available daytime GPP and report missing percentages without a coverage cutoff. The app supports both NT/DT estimates, automatic coordinates/dates, and coverage reports for each selected timestep. See [importer and batch instructions](tools/README.md) for the optional pinned Shuttle download workflow and validation.
+
+## Earth Engine web app v4
+
+The current deployment source is [ACCLIM v4](gee/ACCLIM_RT_GEE_web_app_script_v4_deploy.js). Open it in the Google Earth Engine Code Editor and run it in an Earth Engine project with access to the selected inputs. Choose a site, date range, timestep, forcing source and canopy methods in the app. The v4 workflow performs weather and satellite alignment, physiology and full CSV assembly in the browser. Tower GPP and ET can be displayed when tower forcing is selected and the data are available. Export the model settings alongside results to record the run configuration.
+
+The [v2 shapefile example](gee/Acclim_v2_shapefile.js) supports the legacy workflow. The tower importers and R reference are also available in this repository.
