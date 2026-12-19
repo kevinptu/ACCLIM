@@ -1,6 +1,6 @@
 # ACCLIM
 
-**A**ssimilation** **C**apacity **C**oordinates with **L**ight **I**nterception **M**odel**
+**A**ssimilation** **C**apacity **C**oordinates with **L**ight **I**nterception **M**odel
 
 ACCLIM is a calibration-free model of dynamic physiological leaf acclimation and physical soil-atmosphere accommodation that estimates how much carbon an ecosystem takes up through photosynthesis and how much water is lost to the atmosphere. It combines satellite observations of vegetation with weather to diagnose photosynthetic capacity and maximum transpiration based on sunlight capture by green leaf area, and how incoming light and available energy are shared between the canopy and soil. Developed by Kevin Tu.
 
