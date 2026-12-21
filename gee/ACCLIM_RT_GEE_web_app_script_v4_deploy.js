@@ -1,5 +1,12 @@
 var ACCLIM_PARAMS = {
 kndvi_sigma: 0.15,
+annualKNDVIGPP: false,
+gppKNDSmoothPasses: 10,
+gppKNDSmoothDays: 3,
+wdrvi_alpha: 0.5,
+WDRVImin: -0.33,
+WDRVImax: 1,
+kndviSigmaMode: 'MANUAL',
 GE_scale: 0.1,
 blend_exp: 1,
 fiparMethod: 'NDVI_SEASONAL',
@@ -7,13 +14,18 @@ fexp: 1,
 fge_exp: 1,
 fitVIMinP05: false,
 fitNDVIminGE: false,
-fgreenSource: 'FAPAR_RATIO',
+fgreenSource: 'FAPAR_LOCAL_PEAKS',
+localPeakSmoothingIterations: 21,
+localPeakWindowDays: 21,
+localPeakMinValleyDepth: 0,
+localPeakValleyMode: 'ABSOLUTE',
+localPeakRelativeDepth: 0.15,
 fgreen_exp_fapar: 1,
-fgreen_exp_fipar: 0,
+fgreen_exp_fipar: 0.5,
 fapar_ge_min: 0,
-fabs: 0.9,
+fabs: 0.8,
 mSR: 0.1,
-faparMethod: 'FIPAR_SEASONAL',
+faparMethod: 'EVI2',
 fitEVI2maxFixed: false,
 useSharedFPAR: false,
 fitEVI2: false,
@@ -841,7 +853,17 @@ if(config.collectGEBounds) return raw.filter(ee.Filter.neq('satellite_status','u
 if(!carbonFinite(p.ge_min_fipar)||!carbonFinite(p.ge_max_fipar)||p.ge_max_fipar<=p.ge_min_fipar)
 throw new Error('Scaled '+fiparFitIndex(p)+' FIPAR requires fitted bounds or a maximum greater than the minimum.');
 }
-var ready=raw.filter(ee.Filter.eq('model_valid',1)).map(function(f) {
+var validRows=raw.filter(ee.Filter.eq('model_valid',1));
+var warmSigma=p.kndviSigmaMode==='WARM_ALBEDO';
+var resolvedSigma;
+if(warmSigma){
+var warm=validRows.filter(ee.Filter.gt('Tdaily',0)).filter(ee.Filter.notNull(['red','nir']))
+.map(function(f){return f.set('_warm_albedo',f.getNumber('red').add(f.getNumber('nir')).divide(2));});
+resolvedSigma=ee.Number(ee.Algorithms.If(warm.size(),warm.aggregate_mean('_warm_albedo'),0));
+p.kndvi_sigma=ee.Number(ee.Algorithms.If(resolvedSigma.gt(0),resolvedSigma,p.kndvi_sigma));
+}
+var ready=validRows.map(function(f) {
+if(warmSigma)f=f.set('_warm_albedo_sigma',resolvedSigma);
 var tday=f.getNumber('Tmax').multiply(0.75).add(f.getNumber('Tmin').multiply(0.25));
 var ea=f.getNumber('ea'), albedo=f.getNumber('red').add(f.getNumber('nir')).divide(2).max(0).min(1);
 var fipar=p.fiparMethod==='PROSAIL' ? f.getNumber('rt_fipar_daylight') : computeFIPAR(f.getNumber('NDVI'),p,f.get('GE'),f.get('rt_soil_ndvi'),f.getNumber('EVI2'),f.get('GCC'),f.get('NGE'),f.getNumber('red'),f.getNumber('nir'));
@@ -1055,7 +1077,27 @@ return modelEE.Number(modelEE.Algorithms.If(n.gt(0),n.pow(modelEE.Number(ndvi).a
 function usesDedicatedFIPARNDVIBounds(method) {
 return method === 'NDVI' || method === 'NDVI_SEASONAL' || method === 'NDVI_RT_SOIL' || method === 'KNDVI_NDVI_MEAN';
 }
+function scaledWDRVI(red,nir,p) {
+var weightedNIR=modelEE.Number(nir).multiply(p.wdrvi_alpha);
+red=modelEE.Number(red);
+var denominator=weightedNIR.add(red);
+var valid=denominator.gt(0);
+var index=weightedNIR.subtract(red).divide(modelEE.Number(modelEE.Algorithms.If(valid,denominator,1)));
+return modelEE.Number(modelEE.Algorithms.If(valid,index.subtract(p.WDRVImin)
+.divide(p.WDRVImax-p.WDRVImin).max(0).min(1),0));
+}
+function validateWDRVI(p) {
+if(p.faparMethod!=='WDRVI'&&p.fiparMethod!=='WDRVI')return;
+if(!carbonFinite(p.wdrvi_alpha)||p.wdrvi_alpha<=0||p.wdrvi_alpha>1||
+!carbonFinite(p.WDRVImin)||!carbonFinite(p.WDRVImax)||p.WDRVImax<=p.WDRVImin)
+throw new Error('WDRVI requires 0 < alpha ≤ 1 and finite bounds with WDRVImax > WDRVImin.');
+}
+function scaleEVI2(evi2, minimum, maximum) {
+return modelEE.Number(evi2).subtract(minimum).divide(modelEE.Number(maximum).subtract(minimum)).max(0).min(1);
+}
 function computeFIPAR(ndvi, p, ge, soilNDVI, evi2, gcc, nge, red, nir) {
+if(p.fiparMethod==='EVI2_FIXED_POWER')return scaleEVI2(evi2,p.EVI2min,p.EVI2max).pow(p.EVI2exp);
+if(p.fiparMethod==='WDRVI')return scaledWDRVI(red,nir,p);
 if(usesFixedKNDVIFIPAR(p.fiparMethod)){
 var kndvi=modelFixedSigmaKNDVI(red,nir,p.kndvi_sigma);
 return p.fiparMethod==='KNDVI_NDVI_MEAN'?kndvi.add(scaledNDVIFIPAR(ndvi,p)).multiply(0.5):kndvi;
@@ -1112,7 +1154,7 @@ function needsKNDVISigma(method) {
 return usesFixedKNDVISigma(method)||method==='EVI2_KNDVI_FIT'||method==='NDVI_KNDVI_FIT';
 }
 function usesFAPARGreenness(method) {
-return usesFixedKNDVISigma(method)||method==='SIMPLE_RATIO';
+return usesFixedKNDVISigma(method)||method==='SIMPLE_RATIO'||method==='WDRVI'||method==='EVI2';
 }
 function modelFixedSigmaKNDVI(red,nir,sigma) {
 var distance=modelEE.Number(nir).subtract(red).divide(sigma);
@@ -1120,6 +1162,7 @@ var kernel=distance.pow(2).multiply(-0.5).exp();
 return modelEE.Number(1).subtract(kernel).divide(kernel.add(1));
 }
 function basePhotosyntheticFAPAR(instant, p) {
+if(p.faparMethod==='WDRVI')return scaledWDRVI(instant.get('red'),instant.get('nir'),p).multiply(p.fabs);
 if(p.faparMethod==='KNDVI_NDVI_SIGMA'){
 var kernel=modelEE.Number(instant.get('NDVI')).pow(2).multiply(-2).exp();
 return modelEE.Number(1).subtract(kernel).divide(kernel.add(1));
@@ -1210,7 +1253,7 @@ var FAPAR_in = modelEE.Number(instant.get('EVI2'));
 var FAPAR = modelEE.Number(instant.get('NDVI')).pow(2);
 if (p.faparMethod === 'EVI2' && !p.fitEVI2) {
 var minimum = modelEE.Number(p.useRTSoilEVI2min ? instant.get('rt_soil_evi2') : p.EVI2min);
-FAPAR = FAPAR_in.subtract(minimum).divide(modelEE.Number(p.EVI2max).subtract(minimum)).max(0).min(1);
+FAPAR = scaleEVI2(FAPAR_in,minimum,p.EVI2max);
 if (p.powerFixedEVI2) FAPAR = FAPAR.pow(p.EVI2exp);
 } else if (p.faparMethod === 'EVI2') {
 var fitRange = modelEE.Number(modelEE.Algorithms.If(p.faparFit.valid, p.faparFit.max.subtract(p.faparFit.min), 1));
@@ -1218,7 +1261,8 @@ var scaledEVI2 = FAPAR_in.subtract(p.faparFit.min)
 .divide(fitRange).max(0).min(1);
 FAPAR = modelEE.Number(modelEE.Algorithms.If(p.faparFit.valid, scaledEVI2, FAPAR));
 }
-return FAPAR.pow(p.fexp);
+var base=FAPAR.pow(p.fexp);
+return p.faparMethod==='EVI2'?base.multiply(p.fabs):base;
 }
 function ndviBlendWeight(ndvi, p) {
 if (typeof p.blend_exp !== 'number' || !isFinite(p.blend_exp) || p.blend_exp < 0) {
@@ -1891,7 +1935,7 @@ surface_temperature_units: 'degrees C'});
 function fitEVI2FAPAR(forcingFC, params) {
 var p = mergeParams(ACCLIM_PARAMS, params || {});
 var fields = ['NDVI', 'EVI2'];
-var useModelFIPAR=['GE_BOUNDED','NDVI_EVI2_MEAN'].indexOf(p.fiparMethod)>=0||usesFixedKNDVIFIPAR(p.fiparMethod);
+var useModelFIPAR=['GE_BOUNDED','NDVI_EVI2_MEAN','WDRVI','EVI2_FIXED_POWER'].indexOf(p.fiparMethod)>=0||usesFixedKNDVIFIPAR(p.fiparMethod);
 if(useModelFIPAR)fields.push('FIPAR');
 var pairs = forcingFC.filter(modelEE.Filter.notNull(fields))
 .filter(modelEE.Filter.gte('NDVI', -1)).filter(modelEE.Filter.lte('NDVI', 1))
@@ -1935,6 +1979,114 @@ return modelEE.Number(modelEE.Algorithms.If(positive, fapar.divide(denominator),
 function canopyGreenness(seasonalRatio, exponent) {
 return exponent === 0 ? modelEE.Number(1) : modelEE.Number(seasonalRatio).pow(exponent);
 }
+function localPeakValleyResets(values, minDepth, relative) {
+// For each point, find the highest shoulder before encountering a lower value.
+function shoulders(start,step){
+var stack=[], heights=[];
+for(var i=start;i>=0&&i<values.length;i+=step){
+var value=values[i], high=value;
+while(stack.length&&stack[stack.length-1].value>=value){
+high=Math.max(high,stack.pop().high);
+}
+stack.push({value:value,high:high});
+heights[i]=high;
+}
+return heights;
+}
+var left=shoulders(0,1), right=shoulders(values.length-1,-1);
+var forward=[], backward=[];
+for(var first=0;first<values.length;){
+var last=first, bottom=values[first];
+while(last+1<values.length&&values[last+1]===bottom)last++;
+var shoulder=Math.min(left[first],right[last]);
+if(first>0&&last+1<values.length&&values[first-1]>bottom&&values[last+1]>bottom&&
+shoulder-bottom+1e-12>=minDepth*(relative?shoulder:1)){
+forward[last+1]=true;
+backward[first-1]=true;
+}
+first=last+1;
+}
+return {forward:forward,backward:backward};
+}
+function smoothDailyCurve(anchors, first, last, iterations, windowDays) {
+var day=86400000, values=[], right=0;
+for(var t=first;t<=last;t+=day){
+while(right<anchors.length-1 && anchors[right].time<t)right++;
+var a=anchors[Math.max(0,right-1)], b=anchors[right];
+var fraction=a===b?0:Math.max(0,Math.min(1,(t-a.time)/(b.time-a.time)));
+values.push(a.value+fraction*(b.value-a.value));
+}
+var interpolated=values; var radius=Math.floor(windowDays/2);
+for(var pass=0;radius>0&&pass<iterations;pass++){
+var next=values.slice();
+var left=0, right=0, sum=values[0];
+for(var i=1;i<values.length-1;i++){
+var start=Math.max(0,i-radius), end=Math.min(values.length-1,i+radius);
+while(right<end)sum+=values[++right];
+while(left<start)sum-=values[left++];
+var mean=sum/(end-start+1);
+next[i]=Math.abs(mean-values[i])<1e-12?values[i]:mean;
+}
+values=next;
+}
+return {interpolated:interpolated,smoothed:values};
+}
+function localPeakDailyGreenness(anchors, first, last, iterations, windowDays, minValleyDepth, relativeValleyDepth) {
+var curve=smoothDailyCurve(anchors,first,last,iterations,windowDays),values=curve.smoothed;
+var resets=localPeakValleyResets(values,minValleyDepth,relativeValleyDepth);
+function direction(start,step,reset){
+var ratios=[], peak=0;
+for(var i=start;i>=0&&i<values.length;i+=step){
+var x=values[i];
+peak=i===start||reset[i]?x:Math.max(peak,x);
+ratios[i]=peak>0?Math.max(0,Math.min(1,curve.interpolated[i]/peak)):0;
+}
+return ratios;
+}
+return {forward:direction(0,1,resets.forward),backward:direction(values.length-1,-1,resets.backward),interpolated:curve.interpolated,smoothed:values};
+}
+function applyAnnualKNDVIGPP(rows,observations,p) {
+var years={}, day=86400000;
+var valid=rows.filter(function(r){return carbonFinite(r.PredGPPmean);});
+valid.forEach(function(r){
+var year=rowModelYear(r);
+if(!years[year])years[year]={rows:[],anchors:[]};
+years[year].rows.push(r);
+});
+var southern=valid.length&&valid[0].latitude<0;
+observations.forEach(function(r){
+var group=years[modelYearStart(carbonDateString(r.millis),southern).slice(0,4)];
+if(group&&carbonFinite(r.red)&&carbonFinite(r.nir))
+group.anchors.push({time:r.millis,value:fixedSigmaKNDVI(r.red,r.nir,p.kndvi_sigma)});
+});
+Object.keys(years).forEach(function(year){
+var group=years[year], a=group.anchors;
+if(!a.length)throw new Error('Annual kNDVI GPP requires satellite observations in model year '+year+'.');
+var first=a[0].time, last=a[a.length-1].time;
+var smoothed=smoothDailyCurve(a,first,last,p.gppKNDSmoothPasses,p.gppKNDSmoothDays).smoothed;
+var peak=0, index=0;
+smoothed.forEach(function(x,i){if(x>peak){peak=x;index=i;}});
+if(!(peak>0))throw new Error('Annual kNDVI GPP requires positive peak kNDVI in model year '+year+'.');
+var time=first+index*day;
+var reference=group.rows.filter(function(r){return r.period_start_millis<=time&&time<r.period_end_millis;})[0];
+if(!reference)throw new Error('No valid GPP period contains the kNDVI peak on '+carbonDateString(time)+'.');
+var peakGPP=reference.PredGPPmean;
+group.rows.forEach(function(r){
+var kndvi=fixedSigmaKNDVI(r.red,r.nir,p.kndvi_sigma);
+r.GPP_physiology=r.PredGPPmean;
+r.GPP_kNDVI=kndvi;
+r.GPP_kNDVImax=peak;
+r.GPP_kNDVI_peak_date=carbonDateString(time);
+r.GPPmax=peakGPP;
+r.PredGPPmean=peakGPP*kndvi/peak;
+r.GPP_period_gC_m2=r.PredGPPmean*r.daylight_seconds*12e-6;
+r.GPPdaily=r.GPP_period_gC_m2*86400/r.period_seconds;
+r.NPP_period_gC_m2=r.GPP_period_gC_m2*p.CUEplant;
+r.NPPdaily=r.GPPdaily*p.CUEplant;
+});
+});
+return rows;
+}
 function seasonalCaptureForcing(list,p) {
 var seasonalFAPAR=p.faparMethod==='FIPAR_SEASONAL';
 var directFAPAR=usesDirectFIPARGreenness(p);
@@ -1950,26 +2102,61 @@ return modelEE.Number(modelEE.Algorithms.If(f.propertyNames().contains('latitude
 f.geometry().centroid(1).coordinates().get(1)));
 }
 var fullSeason=p.fgreenSource==='FAPAR_SEASON_PEAK', localPeaks=p.fgreenSource==='FAPAR_LOCAL_PEAKS', peaks;
-if(localPeaks){
+if(localPeaks && list.items){
+var day=86400000, anchors=[], fallback=[], periods=[], cursor=0;
+var observed=modelEE.localPeakObservations||[];
+var directColor=usesGEForFIPAR(p)||p.fiparMethod==='GE_BOUNDED'||/GE|GCC/.test(p.faparMethod);
+var periodFAPAR=directColor||p.faparMethod==='RT_CHL'||p.faparMethod==='RT_LEAF'||
+p.faparMethod==='PROSAIL'||(directFAPAR&&p.fiparMethod==='PROSAIL');
+list.items.forEach(function(f){
+var start=+f.getNumber('period_start_millis'), end=+f.getNumber('period_end_millis');
+var midpoint=start+Math.floor((end-start-day)/(2*day))*day;
+var period={feature:f,time:midpoint};
+periods.push(period);
+var base=+limitFAPAR(baseFAPAR(f,f.getNumber('FIPAR')));
+if(isFinite(base))fallback.push({time:midpoint,value:base});
+while(cursor<observed.length&&observed[cursor].millis<end){
+var obs=observed[cursor++];
+if(periodFAPAR||obs.millis<start||!isFinite(obs.NDVI))continue;
+if(p.faparMethod==='SIMPLE_RATIO'&&obs.red<=0||sampledKNDVI(p.faparMethod)&&!carbonFinite(obs.kNDVI))continue;
+var satellite=f.set({NDVI:obs.NDVI,EVI2:obs.EVI2,red:obs.red,nir:obs.nir,kNDVI:obs.kNDVI});
+var raw=p.fiparMethod==='PROSAIL'?f.getNumber('FIPAR'):
+computeFIPAR(obs.NDVI,p,f.get('GE'),f.get('rt_soil_ndvi'),obs.EVI2,f.get('GCC'),f.get('NGE'),obs.red,obs.nir);
+var value=+limitFAPAR(baseFAPAR(satellite,raw));
+if(isFinite(value))anchors.push({time:obs.millis,value:value});
+}
+});
+if(!periods.length)return list;
+if(!anchors.length)anchors=fallback;
+if(!anchors.length)throw new Error('Local peaks require valid unweighted FAPAR.');
+var first=anchors[0].time;
+var last=anchors[anchors.length-1].time;
+var relative=p.localPeakValleyMode==='RELATIVE';
+var depth=relative?p.localPeakRelativeDepth:p.localPeakMinValleyDepth;
+var ratios=localPeakDailyGreenness(anchors,first,last,p.localPeakSmoothingIterations,p.localPeakWindowDays,depth,relative);
+periods.forEach(function(period){
+var i=(Math.max(first,Math.min(last,period.time))-first)/day;
+period.feature=period.feature.set({fgreen_for:ratios.forward[i],fgreen_bac:ratios.backward[i],local_peak_fapar_interpolated:ratios.interpolated[i],local_peak_fapar_smoothed:ratios.smoothed[i]});
+});
+list=modelEE.List(periods.map(function(period){return period.feature;}));
+}
+else if(localPeaks){
 function peakPass(input,ratioKey){
 var result=modelEE.Dictionary(input.iterate(function(item,previous){
 var f=modelEE.Feature(item), state=modelEE.Dictionary(previous);
-var value=f.getNumber('_local_peak_fapar'),year=f.getNumber('_local_peak_year');
-var sameYear=year.eq(modelEE.Number(state.get('year')));
-var count=modelEE.Number(modelEE.Algorithms.If(sameYear,state.get('count'),0));
+var value=f.getNumber('_local_peak_fapar'),count=modelEE.Number(state.get('count'));
 var last=modelEE.Number(state.get('last')), earlier=modelEE.Number(state.get('earlier'));
 var trough=count.gte(2).and(value.gt(last)).and(last.lt(earlier));
 var reset=count.eq(0).or(trough);
 var peak=modelEE.Number(modelEE.Algorithms.If(reset,value,modelEE.Number(state.get('peak')).max(value)));
-return modelEE.Dictionary({year:year,count:count.add(1),last:value,earlier:last,peak:peak,
+return modelEE.Dictionary({count:count.add(1),last:value,earlier:last,peak:peak,
 rows:modelEE.List(state.get('rows')).add(f.set(ratioKey,absorptionInterceptionRatio(value,peak)))});
-},modelEE.Dictionary({year:-1,count:0,last:0,earlier:0,peak:0,rows:modelEE.List([])})));
+},modelEE.Dictionary({count:0,last:0,earlier:0,peak:0,rows:modelEE.List([])})));
 return modelEE.List(result.get('rows'));
 }
 var prepared=list.map(function(item){
 var f=modelEE.Feature(item);
-var year=modelYearNumber(modelEE.Date(f.get('period_end_millis')).advance(-1,'second'),latitudeOf(f));
-return f.set({_local_peak_fapar:limitFAPAR(baseFAPAR(f,f.getNumber('FIPAR'))),_local_peak_year:year});
+return f.set('_local_peak_fapar',limitFAPAR(baseFAPAR(f,f.getNumber('FIPAR'))));
 });
 list=peakPass(peakPass(prepared,'fgreen_for').reverse(),'fgreen_bac').reverse();
 }
@@ -2069,7 +2256,7 @@ b_fge:ndviMax.max(0).pow(p.color_exp_fapar).subtract(fgeMax)});
 });
 }
 var modelEE=ee;
-function browserPhysiology(rows,params,latitude) {
+function browserPhysiology(rows,params,latitude,localPeakObservations) {
 var geometry={centroid:function(){return {coordinates:function(){return list([0,latitude]);}};}};
 function value(x){return x instanceof Num?x.n:x;}
 function truth(x){return !!value(x);}
@@ -2173,6 +2360,7 @@ var a=f.get(key);return k==='neq'&&a==null?false:a!=null&&operations[k](+a,+x);
 });
 var server=modelEE;
 try {
+scalar.localPeakObservations=localPeakObservations;
 modelEE=scalar;
 var input=collection(rows.map(function(row){return feature(geometry,row);}));
 var baseline=runACCLIM(input,mergeParams(params,{deferBuckets:true}));
@@ -2191,6 +2379,10 @@ return out;
 }
 function runACCLIM(forcingFC, params) {
 var p = mergeGreennessParams(params);
+validateWDRVI(p);
+if(p.fiparMethod==='EVI2_FIXED_POWER'&&
+(!carbonFinite(p.EVI2min)||!carbonFinite(p.EVI2max)||p.EVI2max<=p.EVI2min||!carbonFinite(p.EVI2exp)||p.EVI2exp<0))
+throw new Error('Scaled EVI2 FIPAR requires finite bounds with EVI2max > EVI2min and a nonnegative EVI2exp.');
 if (!carbonFinite(p.color_exp_fapar) || p.color_exp_fapar < 0) {
 throw new Error('color_exp_fapar must be finite and nonnegative.');
 }
@@ -2218,7 +2410,7 @@ if(p.faparMethod==='EVI2_KNDVI_FIT'&&(!carbonFinite(p.m_abs_kNDVI)||!carbonFinit
 throw new Error('EVI2 fitted to kNDVI requires fitted slope and intercept.');
 if(p.faparMethod==='NDVI_KNDVI_FIT'&&(!carbonFinite(p.m_abs_kNDVI_2)||!carbonFinite(p.b_abs_kNDVI_2)))
 throw new Error('NDVI fitted to kNDVI requires fitted slope and intercept.');
-var bands = {NDVI_KNDVI_FIT:['red','nir'], EVI2_KNDVI_FIT:['red','nir'], SIMPLE_RATIO:['red','nir'], NIRV:['nir'], NDVI_RED_EXP:['red'], KNDVI:['red','nir'], KNDVI_NDVI_BLEND:['red','nir'], KNDVI_NDVI_MEAN:['red','nir'], GCC_PRIME_ANNUAL_NDVI:['GCC_prime'], NGE_ANNUAL_NDVI:['NGE']}[p.faparMethod];
+var bands = {WDRVI:['red','nir'], NDVI_KNDVI_FIT:['red','nir'], EVI2_KNDVI_FIT:['red','nir'], SIMPLE_RATIO:['red','nir'], NIRV:['nir'], NDVI_RED_EXP:['red'], KNDVI:['red','nir'], KNDVI_NDVI_BLEND:['red','nir'], KNDVI_NDVI_MEAN:['red','nir'], GCC_PRIME_ANNUAL_NDVI:['GCC_prime'], NGE_ANNUAL_NDVI:['NGE']}[p.faparMethod];
 if (bands) forcingFC = forcingFC.map(function(f) {
 var available = f.toDictionary(bands).size().eq(bands.length);
 if(p.faparMethod==='SIMPLE_RATIO')available=available.and(f.getNumber('red').gt(0));
@@ -2239,7 +2431,7 @@ if(p.faparMethod==='SIMPLE_RATIO')forcingFC=forcingFC.filter(modelEE.Filter.gt('
 forcingFC = forcingFC.filter(modelEE.Filter.notNull(['Tmin','Tmax','SWRdaily','ea','NDVI','EVI2','Rnday']));
 if((p.faparMethod==='FGE' || p.faparMethod==='FGE_ANNUAL_NDVI' || p.faparMethod==='NDVI_BLEND_ANNUAL_FGE' || p.faparMethod==='GE_NDVI_MIN' || p.faparMethod==='NDVI_BLEND' || usesGEForFIPAR(p)) && p.fge_exp>0)forcingFC=forcingFC.filter(modelEE.Filter.notNull(['GE']));
 if(p.faparMethod==='FIPAR_ANNUAL_GE')forcingFC=forcingFC.filter(modelEE.Filter.notNull(['FAPAR_GEprime']));
-if (p.faparMethod !== 'FIPAR_SEASONAL' && p.faparMethod !== 'FIPAR_ANNUAL_GE' && p.faparMethod !== 'NDVI' && p.faparMethod !== 'EVI2' && p.faparMethod !== 'FIPAR' && p.faparMethod !== 'FGE' && p.faparMethod !== 'FGE_ANNUAL_NDVI' && p.faparMethod !== 'NDVI_BLEND_ANNUAL_FGE' && p.faparMethod !== 'GCC_PRIME_ANNUAL_NDVI' && p.faparMethod !== 'NGE_ANNUAL_NDVI' && p.faparMethod !== 'NDVI_BLEND' && p.faparMethod !== 'GE_NDVI_MIN' && p.faparMethod !== 'NDVI_GE_OFFSET' && p.faparMethod !== 'NIRV' && p.faparMethod !== 'KNDVI_NDVI_SIGMA' && p.faparMethod !== 'EVI2_KNDVI_FIT' && p.faparMethod !== 'NDVI_KNDVI_FIT' && p.faparMethod !== 'SIMPLE_RATIO' && p.faparMethod !== 'NDVI_RED_EXP' && p.faparMethod !== 'PROSAIL' && !usesFixedKNDVISigma(p.faparMethod) && !sampledKNDVI(p.faparMethod) && !rtAbsorptionMethod(p.faparMethod)) throw new Error('Unknown FAPAR method.');
+if (p.faparMethod !== 'FIPAR_SEASONAL' && p.faparMethod !== 'FIPAR_ANNUAL_GE' && p.faparMethod !== 'NDVI' && p.faparMethod !== 'EVI2' && p.faparMethod !== 'FIPAR' && p.faparMethod !== 'FGE' && p.faparMethod !== 'FGE_ANNUAL_NDVI' && p.faparMethod !== 'NDVI_BLEND_ANNUAL_FGE' && p.faparMethod !== 'GCC_PRIME_ANNUAL_NDVI' && p.faparMethod !== 'NGE_ANNUAL_NDVI' && p.faparMethod !== 'NDVI_BLEND' && p.faparMethod !== 'GE_NDVI_MIN' && p.faparMethod !== 'NDVI_GE_OFFSET' && p.faparMethod !== 'NIRV' && p.faparMethod !== 'KNDVI_NDVI_SIGMA' && p.faparMethod !== 'EVI2_KNDVI_FIT' && p.faparMethod !== 'NDVI_KNDVI_FIT' && p.faparMethod !== 'SIMPLE_RATIO' && p.faparMethod !== 'WDRVI' && p.faparMethod !== 'NDVI_RED_EXP' && p.faparMethod !== 'PROSAIL' && !usesFixedKNDVISigma(p.faparMethod) && !sampledKNDVI(p.faparMethod) && !rtAbsorptionMethod(p.faparMethod)) throw new Error('Unknown FAPAR method.');
 if (p.faparMethod === 'EVI2' && p.fitEVI2 && !p.faparFit) p.faparFit = fitEVI2FAPAR(forcingFC, p);
 if (p.faparMethod === 'EVI2' && p.fitEVI2 && p.fitEVI2maxFixed) p.faparFit = fixedUpperEVI2Fit(p.faparFit);
 if (p.faparMethod === 'EVI2' && !p.fitEVI2 &&
@@ -3535,11 +3727,11 @@ var fitMode=objective.getValue(), twoStage=fitMode==='RED_NIR_FAPAR';
 var blendParams=mergeParams(ACCLIM_PARAMS,{});
 if(fitMode==='RED_NIR_SPECTRAL_BLEND' && typeof UI!=='undefined' && UI.vegetationParameters) {
 ['GE_scale','blend_exp','ndvi_exp_fapar'].forEach(function(key) {
-var text=UI.vegetationParameters[key].getValue().trim();
+var text=(UI.vegetationParameters[key].getValue()||'').trim();
 blendParams[key]=text?Number(text):NaN;
 });
 }
-var skyText=twoStage && typeof UI!=='undefined' && UI.rtDiffuse ? UI.rtDiffuse.getValue().trim() : '0.5';
+var skyText=twoStage && typeof UI!=='undefined' && UI.rtDiffuse ? (UI.rtDiffuse.getValue()||'').trim() : '0.5';
 var sky=Number(skyText);
 if(twoStage && (!skyText || !isFinite(sky) || sky<0 || sky>1)){
 status.setValue('Enter a diffuse PAR photon fraction between 0 and 1.'); return;
@@ -3949,7 +4141,7 @@ if(cfg.southern===undefined){
 evaluateModelRequest(geom.centroid(1).coordinates(),request,'Determining model year',function(xy,error){
 if(request!==UI._requestId)return;
 if(error){done(null,error);return;}
-cfg.southern=xy[1]<0; if(config)config.southern=cfg.southern;
+cfg.southern=xy[1]<0; if(config){config.southern=cfg.southern;config.longitude=xy[0];}
 runForGeometryAsync(geom,start,end,params,cfg,done);
 });
 return;
@@ -3966,6 +4158,7 @@ var annualFAPARCalibration=null,annualFAPARPass=false;
 function complete(rows){
 if(params.calibrateAnnualFAPAR && !annualFAPARPass) {
 if(params.useSharedFPAR){done(null,'Annual FAPAR calibration requires separate FAPAR/FIPAR.');return;}
+runTimingStage('Annual FAPAR calibration');
 annualFAPARCalibration=solveAnnualFAPAR(rows,params,true);
 annualFAPARPass=true;
 params.annualFAPARMultipliers=annualFAPARCalibration.multipliers;
@@ -4032,7 +4225,8 @@ if(params.faparMethod==='KNDVI_TEMPORAL'){
 d.kndvi_reference_start=refStart; d.kndvi_reference_end=refEnd;
 }
 if(params.faparMethod==='KNDVI_SPATIAL')d.kndvi_radius_km=sigmaRadius;
-if(!sampledKNDVI(params.faparMethod)&&carbonFinite(d.red)&&carbonFinite(d.nir)&&params.kndvi_sigma>0){
+if(carbonFinite(d.red)&&carbonFinite(d.nir))d.albedo_red_nir=(d.red+d.nir)/2;
+if(!sampledKNDVI(params.faparMethod)&&carbonFinite(d.albedo_red_nir)&&params.kndvi_sigma>0){
 if(params.faparMethod==='KNDVI_NDVI_SIGMA'&&carbonFinite(d.NDVI)){
 d.kndvi_sigma=(d.nir+d.red)/2;
 var ndviKernel=Math.exp(-2*d.NDVI*d.NDVI);
@@ -4102,6 +4296,7 @@ var geBoundsResolved=false;
 function simulate() {
 if(params.fiparMethod==='GE_BOUNDED' && !geBoundsResolved) {
 var index=fiparFitIndex(params);
+runTimingStage('Fitting FIPAR index bounds');
 setStatus('Fitting scaled '+index+' to the NDVI and EVI2 midpoint...');
 var calibration=assembleSelectedForcing(geom,start,end,mergeParams(cfg,{collectGEBounds:true}));
 materialize(calibration,'Collecting paired '+index+', EVI2 and NDVI for FIPAR',function(rows){
@@ -4114,6 +4309,7 @@ simulate();
 });
 return;
 }
+runTimingStage('Earth Engine forcing assembly and transfer');
 setStatus('Aligning satellite observations with weather timesteps...');
 materialize(assembleSelectedForcing(geom,start,end,cfg),'Aligning satellite and weather inputs',function(rows,forcing) {
 var geByDate={};gePeriods.forEach(function(r){geByDate[r.date]=r;});
@@ -4139,14 +4335,26 @@ d.Rndaily=d.Rnday*d.daylight_seconds/d.period_seconds;
 }
 return d;
 });
+if(params.kndviSigmaMode==='WARM_ALBEDO'){
+var sigmaRow=rows.filter(function(r){return carbonFinite(r._warm_albedo_sigma)&&r._warm_albedo_sigma>0;})[0];
+if(!sigmaRow){done(null,'Warm-period kNDVI sigma requires a positive mean albedo from valid periods with mean air temperature above 0 °C.');return;}
+params.kndvi_sigma=sigmaRow._warm_albedo_sigma;
+}
 if(!rows.some(function(r){return r.model_valid===1||r.model_valid===true;})){complete(rows);return;}
+runTimingStage('Browser physiology and fitted EVI2 diagnostics');
 setStatus('Calculating native '+rows[0].model_cadence+' physiology in the browser...');
 if(params.faparMethod==='EVI2_KNDVI_FIT'||params.faparMethod==='NDVI_KNDVI_FIT'){
 params=mergeParams(params,fitFixedSigmaKNDVI(rows,params.kndvi_sigma,params.faparMethod==='NDVI_KNDVI_FIT'?'NDVI':'EVI2'));
 }
-var baseline=browserPhysiology(rows,params,rows[0].latitude);
+var baseline=browserPhysiology(rows,params,rows[0].latitude,localPeakObservations);
+runTimingStage('Near-surface soil-water bucket fit');
 setStatus('Fitting soil-water buckets and calculating final diagnostics...');
 var fitted=fitNativeBuckets(baseline.rows,params);
+if(params.annualKNDVIGPP){
+runTimingStage('Annual kNDVI GPP scaling');
+fitted=applyAnnualKNDVIGPP(fitted,localPeakObservations,params);
+}
+runTimingStage('Final flux diagnostics');
 complete(finishFluxRows(fitted,mergeParams(params,baseline.fit?{faparFit:baseline.fit}:{})));
 });
 }
@@ -4186,10 +4394,11 @@ if(timeSigma)inputKey+=':kndvi-temporal-v1:'+refStart+':'+refEnd;
 if(sigmaRegion)inputKey+=':kndvi-spatial-wang-v2:'+sigmaRadius;
 var store=cfg.inputStore||sessionInputStore;
 var saved=cfg.refreshInputs?null:store.get(inputKey);
-var weatherRows=[],diagnosticRows=null;
+var weatherRows=[],diagnosticRows=null,localPeakObservations=null;
 var absorptionObs=null, absorptionByDate={};
 var retrieveRT=null;
 function alignAndSimulate(rawSatellite) {
+runTimingStage('Daily satellite interpolation');
 var aligned=alignSatelliteRows(rawSatellite,first,last,cfg.satelliteSource||'MODIS16');
 if(retrieveRT){
 var retrieve=retrieveRT;
@@ -4200,6 +4409,10 @@ return;
 simulateAligned(aligned);
 }
 function simulateAligned(aligned) {
+runTimingStage('Satellite period summaries and radiative transfer');
+if(params.fgreenSource==='FAPAR_LOCAL_PEAKS'||params.annualKNDVIGPP)localPeakObservations=aligned.filter(function(row){
+return row.satellite_status==='observed'&&carbonFinite(row.NDVI)&&carbonFinite(row.EVI2);
+});
 if(absorptionObs) {
 var radiation={};
 var tower=cfg.weatherPlan;
@@ -4254,6 +4467,7 @@ cfg.satelliteSummaries=ee.Dictionary(summarizeSatellitePeriods(periods,aligned,c
 simulate();
 }
 function satelliteBatch() {
+runTimingStage('Earth Engine satellite sampling');
 sampleDateBatches(carbonDateMillis(first)-pad*86400000,carbonDateMillis(last)+(pad+1)*86400000,
 90,request,'Sampling satellite reflectance',function(a,b,tileScale){
 return sampleSatellite(geom,a,b,cfg.satelliteSource||'MODIS16',true,sigmaRegion,timeSigma,false,tileScale);
@@ -4280,12 +4494,14 @@ if(!Object.prototype.hasOwnProperty.call(byDate,row.date))byDate[row.date]=row;
 cfg.weatherByDate=ee.Dictionary(byDate);
 }
 if (saved) {
+runTimingStage('Loading cached inputs and aligning weather');
 setStatus('Reusing weather and satellite inputs for this location...');
 weatherRows=saved.weather;useWeather(weatherRows);
 alignAndSimulate(saved.satellite);
 return;
 }
 {
+runTimingStage('Earth Engine weather sampling');
 setStatus('Sampling selected weather data...');
 var weatherStart=WEATHER_SOURCES[weatherKey].daily?first:first.slice(0,7)+'-01';
 materialize(sampleWeather(geom,weatherStart,last,weatherKey),'Sampling '+weatherKey+' weather',function(rows) {
@@ -4302,6 +4518,7 @@ gePeriods=normalizeGE(diagnostic||[]);
 cfg.gePeriods=ee.FeatureCollection(gePeriods.map(function(r){return ee.Feature(null,r);}));
 if(params.fitNDVIminGE){ndviFit=ndviMinGEFit(gePeriods,params);params.ndvi_min_fapar=ndviFit.intercept;}
 if(params.fitVIMinP05){
+runTimingStage('Historical vegetation minima');
 fetchHistoricalVIMinima(geom,start,cfg.satelliteSource||'MODIS16',params,request,function(fit,error){
 if(error){done(null,error);return;}
 historicalFit=fit;params.ndvi_min_fapar=fit.ndvi;params.EVI2min=fit.evi2;
@@ -4318,6 +4535,7 @@ setStatus('Preparing model inputs…');
 startInputs();
 }
 if (autoEVI2) {
+runTimingStage('SoilGrids automatic EVI2 minimum');
 fetchSoilGridsTexture(geom).evaluate(function(texture, error) {
 if (request !== UI._requestId) return;
 var soil = !error && texture && soilSpectralEstimate(texture);
@@ -4336,8 +4554,11 @@ prepareInputs();
 function startModelInputs() {
 if (!sampleColor) useGE([]);
 else if (saved) useGE(saved.ge);
-else fetchGEPeriods(geom,start,end,cfg.satelliteSource||'MODIS16',periods,request,useGE,
+else {
+runTimingStage('Earth Engine color index sampling');
+fetchGEPeriods(geom,start,end,cfg.satelliteSource||'MODIS16',periods,request,useGE,
 params.offsetGEByYear,cfg.southern,params.fapar_ge_min,params.fapar_ge_max,params.faparMethod==='FIPAR_ANNUAL_GE');
+}
 }
 if(needsRT) {
 if(cfg.rtDiffuse===undefined)cfg.rtDiffuse=.5;
@@ -4375,6 +4596,7 @@ next();
 var cachedCover=cfg.refreshInputs?null:store.get(rtKey);
 retrieveRT=function(next){
 if(cachedCover){useCover(cachedCover,null,next);return;}
+runTimingStage('Radiative transfer sampling and fitting');
 fetchRTCover(geom,start,end,km,fitMode,tolerance,cfg.rtDiffuse,params.EVI2max,params,request,function(obs,error){useCover(obs,error,next);});
 };
 startModelInputs();
@@ -4760,6 +4982,7 @@ SM_initialization:'full initially; RH–VPD bridges missing rain',precip_units:'
 }
 function fitNativeBuckets(input,params) {
 var p=mergeParams(ACCLIM_PARAMS,params||{}),near=nativeFitBucket(input,p.soilBucket);
+runTimingStage('ET-effective soil-water bucket fit');
 var proxy=near.map(function(r){var f={};['date','millis','precip','period_days','period_seconds','daylight_seconds','daylength','fwet_mean','PT_mean','fSM_mean','model_valid','bucket_forcing_missing_pct','bucket_fit_observed'].forEach(function(k){f[k]=r[k];});
 var reference=carbonFinite(r.PredLEday_RHVPD)?r.PredLEday_RHVPD:r.PredLEday_mean;
 return mergeParams(f,{FIPAR:0,PT_dry_soil:r.PT_mean*(1-r.fwet_mean),fSM_mean:carbonFinite(r.fSM_RHVPD)?r.fSM_RHVPD:r.fSM_mean,PredLEsday_mean:reference,PredLEday_mean:reference,PredLEcday_mean:0,PredLEiday_mean:0});});
@@ -5271,6 +5494,7 @@ UI._chartCard.add(ui.Select({items: ['WUE', 'gs'], value: 'WUE',
 onChange: function(metric) { replaceScatter(scatter(metric)); }, style: {margin: '4px 8px'}}));
 }
 function loadCarbonProducts(rows, geom, start, end, requestId, regionName, c4Chart, includeCarbon) {
+runTimingStage('SoilGrids texture retrieval');
 function ready(texture, error) {
 if (requestId !== UI._requestId) return;
 loadCarbonProductsWithTexture(rows, geom, start, end, requestId, regionName,
@@ -5281,9 +5505,11 @@ try { fetchSoilGridsTexture(geom).evaluate(ready); } catch (error) { ready(null,
 function loadCarbonProductsWithTexture(rows, geom, start, end, requestId, regionName, texture, c4Chart, includeCarbon) {
 function finish(annual,error) {
 if (requestId !== UI._requestId) return;
+runTimingStage('Soil and source-depth diagnostics');
 UI.runButton.setDisabled(false);
 var result={monthly:rows,annual:error||!annual?[]:annual.features.map(function(f){return f.properties;})};
 if (!result.monthly || !result.monthly.length) {
+finishRunTiming();
 setStatus('No usable forcing data for this location and date range. MODIS vegetation samples may all be masked. Check the coordinates or choose a different date range.');
 return;
 }
@@ -5300,13 +5526,21 @@ Object.keys(depths).forEach(function(key) { row[key] = depths[key]; });
 var tDepth = transpirationSourceDepth([row]);
 Object.keys(tDepth).forEach(function(key) { row[key] = tDepth[key]; });
 });
+runTimingStage('Climate summaries and chart data preparation');
 var nativeRows=result.monthly;
 var products=includeCarbon?buildCarbonProducts(nativeRows,result.annual,start,end):null;
-UI._lastNative=carbonRowsToFC(nativeRows);
-var monthlyExportRows=aggregateModelMonths(nativeRows);
-result.monthly=nativeRows;
-result.monthly.forEach(function(row){var d=transpirationSourceDepth([row]);Object.keys(d).forEach(function(k){row[k]=d[k];});});
-var output = carbonRowsToFC(nativeRows);
+var climateMonths=aggregateModelMonths(nativeRows.map(function(r){
+return {date:r.date,model_cadence:r.model_cadence,period_seconds:r.period_seconds,
+period_days:r.period_days,daylight_seconds:r.daylight_seconds,daylength:r.daylength,Tdaily:r.Tdaily,precip:r.precip,
+Tdaily_valid_days:r.Tdaily_valid_days};
+}));
+var output=carbonRowsToFC(nativeRows.map(function(r){
+var out={date:r.date};
+['SM_et_mean','SMmax_et','precip','SM_mean','SMmax','VPD_kPa','WUE','satellite_missing_pct','gs','rs'].forEach(function(key){
+if(r[key]!=null)out[key]=r[key];
+});
+return out;
+}));
 UI._lastOutput = nativeRows;
 UI._monthlyExportReady = true;
 var bucketInfo = {};
@@ -5318,6 +5552,7 @@ var selectedPeriodDepth = transpirationSourceDepth(result.monthly);
 Object.keys(selectedPeriodDepth).forEach(function(key) {
 bucketInfo[key] = selectedPeriodDepth[key];
 });
+runTimingStage('Carbon output and charts');
 if(products){
 var byDate={};nativeRows.forEach(function(r){byDate[r.date]=r;});
 UI._lastDaily = products.daily.map(function(r){return nativeRows[0].model_cadence==='daily'?mergeParams(byDate[r.date]||{},r):r;});
@@ -5355,12 +5590,14 @@ addChartNote(ui.Label('1 gC/m² = ' +
 dryBiomassLbAcrePerGCm2.toFixed(2) + ' lb DM/acre (DM=47%C).'));
 }
 }
+runTimingStage('ET and soil-moisture charts');
 addETMoistureCharts(output, bucketInfo, regionName);
-if (carbonFinite(bucketInfo.SMmax_et)) addChartNote(ui.Label(annualClimateNote(monthlyExportRows, start, end, 'precip',nativeRows.some(function(r){return r.latitude<0;}))));
+if (carbonFinite(bucketInfo.SMmax_et)) addChartNote(ui.Label(annualClimateNote(climateMonths, start, end, 'precip',nativeRows.some(function(r){return r.latitude<0;}))));
 if (carbonFinite(bucketInfo.SMmax)) {
 addSoilMoistureChart(output, geom, requestId, regionName, bucketInfo);
 }
-c4Chart(result.monthly,null);
+runTimingStage('FAPAR, GPP, and model comparison charts');
+c4Chart(result.monthly,null,output,climateMonths);
 var soil = soilSpectralEstimate(texture);
 addChartNote(ui.Label('Texture-based bare-soil estimate (0–30 cm): ' + (soil ?
 'R (640 nm) = ' + soil.red.toFixed(3) + ', NIR (850 nm) = ' + soil.nir.toFixed(3) +
@@ -5374,7 +5611,9 @@ addChartNote(ui.Label(bucketInfo.FAPAR_fit_status === 'PROSAIL soil minimum by p
 ' (' + bucketInfo.FAPAR_fit_status + ')'
 : 'FAPAR: NDVI² fallback. Fit needs at least 3 paired months, a positive slope, and minimum below maximum.'));
 }
+runTimingStage('Weather charts');
 addWeatherCharts(output, result.monthly, regionName);
+runTimingStage('PAR and vegetation index comparison');
 addPARIndexComparison(result.monthly, regionName);
 if(!products){setStatus('Model results ready. Optional carbon totals and RAP partitioning were skipped.');return;}
 var valid = products.daily.filter(function(r) { return carbonFinite(r.NPPdaily); }).length;
@@ -5384,9 +5623,11 @@ biomassDays + ' have biomass estimates. Bucket forcing missing before interpolat
 (carbonFinite(bucketInfo.bucket_record_missing_pct)?bucketInfo.bucket_record_missing_pct.toFixed(2)+'%':'unavailable') +
 '. Incomplete windows have blank full totals in CSV.');
 } catch (e) { setStatus('Could not finish model results: '+e.message); }
+finally { finishRunTiming(); }
 }
 if(!includeCarbon){finish(null);return;}
 try {
+runTimingStage('Annual carbon and RAP context retrieval');
 fetchCarbonAnnualContext(geom,start,end,{weatherPlan:UI._runWeatherPlan,weatherSource:UI._lastRun.weatherSource,satelliteSource:UI._lastRun.satelliteSource,southern:UI._lastRun.southern}).evaluate(finish);
 } catch(error){finish(null,error);}
 }
@@ -6044,6 +6285,7 @@ UI.faparSelector = ui.Select({items: [
 {label: 'FAPAR = m_abs_kNDVI_2 × NDVI + b_abs_kNDVI_2 (fit to fixed-sigma kNDVI)', value: 'NDVI_KNDVI_FIT'},
 {label: 'FAPAR = [(1 − w) × kNDVI + w × scaled NDVI] × fabs × fgreen_fapar (fixed sigma)', value: 'KNDVI_NDVI_BLEND'},
 {label: 'FAPAR = 0.5 × (kNDVI + scaled NDVI) × fabs × fgreen_fapar', value: 'KNDVI_NDVI_MEAN'},
+{label: 'FAPAR = scaled WDRVI × fabs × fgreen_fapar', value: 'WDRVI'},
 {label: 'FAPAR = m_abs_ndvi × NDVI + b_abs_ndvi (PROSAIL chlorophyll fit)', value: 'RT_CHL_NDVI'},
 {label: 'FAPAR = m_abs_evi2 × EVI2 + b_abs_evi2 (PROSAIL chlorophyll fit)', value: 'RT_CHL_EVI2'},
 {label: 'FAPAR = PROSAIL chlorophyll absorption', value: 'RT_CHL'},
@@ -6065,16 +6307,19 @@ UI.faparSelector = ui.Select({items: [
 {label: 'FAPAR = w × NDVI^ndvi_exp_fapar + (1 − w) × fge', value: 'NDVI_BLEND'},
 {label: 'FAPAR = scaled NDVI × fabs (10-year fifth-percentile minimum)', value: 'FIPAR_P05'},
 {label: 'FAPAR = scaled NDVI × fabs (minimum fitted at GE′ = 0)', value: 'FIPAR_GE'},
-{label: 'FAPAR = EVI2 scaled to FIPAR', value: 'EVI2_FITTED'},
-{label: 'FAPAR = EVI2 FIPAR-fitted min; fixed max 0.6', value: 'EVI2_FITTED_MIN'},
-{label: 'FAPAR = scaled EVI2 (fixed bounds, EVI2exp)', value: 'EVI2_FIXED_POWER'},
-{label: 'FAPAR = scaled EVI2 (PROSAIL soil minimum)', value: 'EVI2_RT_SOIL'}], value: ACCLIM_PARAMS.faparMethod,
+{label: 'FAPAR = scaled EVI2 × fabs × fgreen_fapar (bounds fitted to FIPAR)', value: 'EVI2_FITTED'},
+{label: 'FAPAR = scaled EVI2 × fabs × fgreen_fapar (fitted minimum, maximum 0.6)', value: 'EVI2_FITTED_MIN'},
+{label: 'FAPAR = scaled EVI2 × fabs × fgreen_fapar (fixed bounds, EVI2exp)', value: 'EVI2_FIXED_POWER'},
+{label: 'FAPAR = scaled EVI2 × fabs × fgreen_fapar (PROSAIL soil minimum)', value: 'EVI2_RT_SOIL'}], value: 'EVI2_FIXED_POWER',
 style: {stretch: 'horizontal', margin: '4px 0px'}});
 UI.inputPanel.add(ui.Label('FAPAR method (applied on Run ACCLIM)'));
 UI.inputPanel.add(UI.faparSelector);
 UI.inputPanel.add(ui.Label('The fge, GCC′ and NGE methods use color_exp_fapar as the exponent on annual NDVImax. Annual maxima use model timesteps in each run year (January start in the north, June start in the south). FAPAR is bounded to 0–1.', {whiteSpace:'pre-wrap'}));
 UI.kndviSigma=ui.Textbox({value:String(ACCLIM_PARAMS.kndvi_sigma)});
-UI.kndviPanel=ui.Panel([ui.Label('kNDVI sigma (fractional reflectance units)'),UI.kndviSigma]);
+UI.kndviSigmaMode=ui.Select({items:[{label:'Enter fixed sigma',value:'MANUAL'},
+{label:'Mean albedo when mean air temperature exceeds 0 °C',value:'WARM_ALBEDO'}],
+value:ACCLIM_PARAMS.kndviSigmaMode,onChange:function(mode){UI.kndviSigma.setDisabled(mode==='WARM_ALBEDO');}});
+UI.kndviPanel=ui.Panel([ui.Label('kNDVI sigma (fractional reflectance units)'),UI.kndviSigmaMode,UI.kndviSigma]);
 UI.inputPanel.add(UI.kndviPanel);
 UI.kndviRadius=ui.Textbox({value:'5'});
 UI.kndviRegionPanel=ui.Panel([ui.Label('Spatial sigma radius around site center (km)'),UI.kndviRadius]);
@@ -6119,7 +6364,10 @@ UI.soilMinimumSelectors = {};
 {key:'fgreen_exp_fipar', label:'fgreen_exp_fipar (transpiration greenness exponent; 0 disables)'},
 {key:'fabs', label:'fabs (fraction of intercepted PAR absorbed by chlorophyll)'},
 {key:'GE_scale', label:'GE_scale'},
-{key:'mSR', label:'mSR (simple-ratio FAPAR multiplier)'}
+{key:'mSR', label:'mSR (simple-ratio FAPAR multiplier)'},
+{key:'wdrvi_alpha', label:'WDRVI alpha (NIR weight)'},
+{key:'WDRVImin', label:'WDRVImin (shared FAPAR and FIPAR scaling minimum)'},
+{key:'WDRVImax', label:'WDRVImax (shared FAPAR and FIPAR scaling maximum)'}
 ].forEach(function(parameter) {
 UI.vegetationPanel.add(ui.Label(parameter.label));
 var input = ui.Textbox({value:String(ACCLIM_PARAMS[parameter.key]), style:{stretch:'horizontal'}});
@@ -6161,7 +6409,32 @@ value:ACCLIM_PARAMS.fgreenSource,
 style:{stretch:'horizontal'}
 });
 UI.vegetationPanel.add(ui.Label('fgreen Method')).add(UI.fgreenSource);
-UI.vegetationPanel.add(ui.Label('Local peaks use unsmoothed model-period FAPAR. A three-point trough resets each directional running peak. The two ratios are multiplied.'));
+UI.annualKNDVIGPP=ui.Checkbox({label:'Scale GPP by kNDVI / annual smoothed kNDVI peak',value:ACCLIM_PARAMS.annualKNDVIGPP});
+UI.gppKNDSmoothPasses=ui.Textbox({value:String(ACCLIM_PARAMS.gppKNDSmoothPasses)});
+UI.gppKNDSmoothDays=ui.Textbox({value:String(ACCLIM_PARAMS.gppKNDSmoothDays)});
+UI.vegetationPanel.add(UI.annualKNDVIGPP);
+UI.vegetationPanel.add(ui.Label('Annual kNDVI GPP smoothing iterations')).add(UI.gppKNDSmoothPasses);
+UI.vegetationPanel.add(ui.Label('Annual kNDVI GPP smoothing window (odd days)')).add(UI.gppKNDSmoothDays);
+UI.localPeakIterations=ui.Textbox({value:String(ACCLIM_PARAMS.localPeakSmoothingIterations)});
+UI.vegetationPanel.add(ui.Label('Local peaks smoothing iterations (0 disables smoothing)')).add(UI.localPeakIterations);
+UI.localPeakWindowDays=ui.Textbox({value:String(ACCLIM_PARAMS.localPeakWindowDays)});
+UI.vegetationPanel.add(ui.Label('Local peaks smoothing window (days, positive odd number)')).add(UI.localPeakWindowDays);
+UI.localPeakValleyMode=ui.Select({items:[{label:'Absolute FAPAR drop',value:'ABSOLUTE'},
+{label:'Fraction of lower shoulder',value:'RELATIVE'}],value:ACCLIM_PARAMS.localPeakValleyMode});
+UI.vegetationPanel.add(ui.Label('Local peaks valley threshold method')).add(UI.localPeakValleyMode);
+UI.localPeakMinValleyDepth=ui.Textbox({value:String(ACCLIM_PARAMS.localPeakMinValleyDepth)});
+UI.localPeakRelativeDepth=ui.Textbox({value:String(ACCLIM_PARAMS.localPeakRelativeDepth)});
+var absoluteValleyPanel=ui.Panel([ui.Label('Minimum valley depth (absolute FAPAR units)'),UI.localPeakMinValleyDepth]);
+var relativeValleyPanel=ui.Panel([ui.Label('Relative valley depth (0.15 = 15% of the lower shoulder)'),UI.localPeakRelativeDepth]);
+UI.vegetationPanel.add(absoluteValleyPanel).add(relativeValleyPanel);
+function showValleyThreshold(mode){
+absoluteValleyPanel.style().set('shown',mode==='ABSOLUTE');
+relativeValleyPanel.style().set('shown',mode==='RELATIVE');
+}
+UI.localPeakValleyMode.onChange(showValleyThreshold);
+showValleyThreshold(UI.localPeakValleyMode.getValue());
+UI.vegetationPanel.add(ui.Label('Leave the threshold blank to use its default. Enter 0 to include every valley.'));
+UI.vegetationPanel.add(ui.Label('Local peaks interpolate unweighted FAPAR daily and apply a centered moving mean. Color and period-fit methods use period FAPAR. Smoothed FAPAR sets peak references and valley resets across years. Forward and backward ratios use unsmoothed FAPAR, each bounded to 0–1, then are multiplied.'));
 UI.vegetationPanel.add(ui.Label('The full-season peak uses all valid periods in each model year (January start in the north, June start in the south).'));
 UI.vegetationPanel.add(ui.Label('FAPAR / FIPAR uses the selected methods before greenness weighting, annual FAPAR calibration, and the FIPAR floor. The ratio is bounded to 0–1 and is 0 when FIPAR is zero or negative.', {whiteSpace:'pre-wrap'}));
 UI.offsetGEByYear=ui.Checkbox({label:'Shift negative GE to zero by model year (annual fge offset methods use unshifted GE)',value:false});
@@ -6211,7 +6484,7 @@ throw new Error('FIPAR fit maximum must exceed its minimum.');
 Object.keys(UI.vegetationParameters).forEach(function(key) {
 if (key === 'ndvi_exp_fipar' && UI.useDynamicFIPARExponent.getValue()) return;
 if (key === 'EVI2min' && UI.faparSelector.getValue() === 'EVI2_RT_SOIL') return;
-var text = UI.vegetationParameters[key].getValue().trim();
+var text = (UI.vegetationParameters[key].getValue()||'').trim();
 if (UI.soilMinimumSelectors[key] && UI.soilMinimumSelectors[key].getValue()) {
 values.autoSoilEVI2min = true;
 return;
@@ -6249,6 +6522,8 @@ items: [
 {label: 'FIPAR = scaled NDVI', value: 'NDVI_SEASONAL'},
 {label: 'FIPAR = kNDVI (fixed sigma)', value: 'KNDVI'},
 {label: 'FIPAR = 0.5 × (kNDVI + scaled NDVI)', value: 'KNDVI_NDVI_MEAN'},
+{label: 'FIPAR = scaled WDRVI', value: 'WDRVI'},
+{label: 'FIPAR = scaled EVI2 (fixed bounds, EVI2exp)', value: 'EVI2_FIXED_POWER'},
 {label: 'FIPAR = scaled GE, GCC or NGE (fit to (NDVI + EVI2)/2)', value: 'GE_BOUNDED'},
 {label: 'FIPAR = (NDVI + EVI2)/2', value: 'NDVI_EVI2_MEAN'},
 {label: 'FIPAR = w × NDVI^ndvi_exp_fipar + (1 − w) × fge', value: 'NDVI_BLEND'}
@@ -6276,9 +6551,9 @@ function updateRTOptions() {
 UI.fiparIndexPanel.style().set('shown',UI.fiparSelector.getValue()==='GE_BOUNDED');
 UI.kndviTimePanel.style().set('shown',UI.faparSelector.getValue()==='KNDVI_TEMPORAL');
 UI.kndviRegionPanel.style().set('shown',UI.faparSelector.getValue()==='KNDVI_SPATIAL');
-UI.kndviPanel.style().set('shown',needsKNDVISigma(UI.faparSelector.getValue())||usesFixedKNDVIFIPAR(UI.fiparSelector.getValue()));
+UI.kndviPanel.style().set('shown',needsKNDVISigma(UI.faparSelector.getValue())||usesFixedKNDVIFIPAR(UI.fiparSelector.getValue())||UI.annualKNDVIGPP.getValue());
 var rtWater=['PROSAIL','RT_NDVI'].indexOf(UI.fiparSelector.getValue())>=0;
-var fixedFIPAR=rtWater||['GE_BOUNDED','NDVI_SEASONAL'].indexOf(UI.fiparSelector.getValue())>=0||usesFixedKNDVIFIPAR(UI.fiparSelector.getValue())||UI.faparSelector.getValue()==='FIPAR_SEASONAL';
+var fixedFIPAR=rtWater||['GE_BOUNDED','NDVI_SEASONAL','WDRVI','EVI2_FIXED_POWER'].indexOf(UI.fiparSelector.getValue())>=0||usesFixedKNDVIFIPAR(UI.fiparSelector.getValue())||UI.faparSelector.getValue()==='FIPAR_SEASONAL';
 if(fixedFIPAR)UI.sharedFPAR.setValue(false,false);
 UI.sharedFPAR.setDisabled(fixedFIPAR);
 var absorption=rtAbsorptionMethod(UI.faparSelector.getValue());
@@ -6286,6 +6561,7 @@ var rtSoil=UI.faparSelector.getValue()==='EVI2_RT_SOIL';
 UI.rtBoxPanel.style().set('shown',absorption||rtWater||rtSoil||UI.faparSelector.getValue()==='PROSAIL');
 }
 UI.fiparSelector.onChange(updateRTOptions);
+UI.annualKNDVIGPP.onChange(updateRTOptions);
 UI.faparSelector.onChange(updateRTOptions);
 updateRTOptions();
 UI.inputPanel.add(ui.Label('Blend weight w = NDVI^blend_exp'));
@@ -6796,7 +7072,6 @@ count+' periods with GPP. Primary: '+(tower.gppVariable||'GPP')+(tower.secondVar
 '. '+(mismatch?'Verify selected location against tower coordinates. ':'')+'Whole-footprint observations; dates '+start+' through '+end+'. '+
 (partial.length?'Partial-month coverage: '+partial.join(', ')+'. Model points remain full-month estimates. ':'')+
 (provenance.citation?'Citation: '+provenance.citation+' ':'')+(provenance.productId?'Product: '+provenance.productId:''));
-UI._lastNative=carbonRowsToFC(cache.rows);
 UI._lastOutput=cache.rows;
 cache.refresh.forEach(function(refresh){refresh();});
 }
@@ -6823,7 +7098,6 @@ var details = field === 'Landsat_LST' ? ' Valid scenes/month: ' + cache.rows.map
 return row.date.slice(0, 7) + ': ' + (row.Landsat_LST_scene_count || 0);
 }).join(', ') : ' Quality-screened observations.';
 note.setValue(name + ': '+UI._lastRun.timestep+' observations; '+count+' periods with quality-screened observations.');
-UI._lastNative = carbonRowsToFC(cache.rows);
 UI._lastOutput=cache.rows;
 cache.refresh.forEach(function(refresh) { refresh(); });
 }
@@ -6880,6 +7154,26 @@ UI._lastDaily = null;
 UI._last16day = null;
 UI._lastRun = null;
 UI._requestId = 0;
+UI.runTimingLabel=ui.Label('',{whiteSpace:'pre-wrap',shown:false});
+UI.statusPanel.add(UI.runTimingLabel);
+function runTimingStage(name) {
+var t=UI._runTiming;
+if(!t||t.request!==UI._requestId||t.total!==undefined||name===t.stage)return;
+var now=Date.now();
+if(t.stage)t.stages.push({name:t.stage,seconds:(now-t.since)/1000});
+t.stage=name;
+t.since=now;
+}
+function finishRunTiming() {
+var t=UI._runTiming;
+if(!t||t.request!==UI._requestId||t.total!==undefined)return;
+runTimingStage(null);
+t.total=(t.since-t.start)/1000;
+UI.runTimingLabel.setValue('Run time '+t.total.toFixed(2)+' s\n'+t.stages.map(function(stage){
+return stage.name+'  '+stage.seconds.toFixed(2)+' s';
+}).join('\n'));
+UI.runTimingLabel.style().set('shown',true);
+}
 function setStatus(msg) {
 UI.statusPanel.style().set({shown: true});
 UI.statusLabel.setValue(msg);
@@ -6889,8 +7183,10 @@ UI._soilSearch=null;
 if(UI.map&&UI._soilLayers)UI._soilLayers.forEach(function(layer){UI.map.layers().remove(layer);});
 UI._soilLayers=[];
 UI._requestId++;
+UI._runTiming=null;
+UI.runTimingLabel.style().set('shown',false);
 UI._monthlyExportReady = false;
-UI._lastNative=null; UI._lastAnnual=null; UI._lastCarbonMonthly=null; UI._lstNDVIRows=null;
+UI._lastAnnual=null; UI._lastCarbonMonthly=null; UI._lstNDVIRows=null;
 UI._downloadRequestId = (UI._downloadRequestId || 0) + 1;
 UI.csvExportPreview.clear();
 UI._lastOutput = null;
@@ -6973,6 +7269,8 @@ return;
 }
 if(UI.analysisMode.getValue()==='lst_ndvi'){runLSTNDVI(geom);return;}
 if(UI.analysisMode.getValue()==='soil_search'){runSoilSearch(geom);return;}
+UI._runTiming={request:UI._requestId,start:Date.now(),stages:[]};
+runTimingStage('Site and run setup');
 if (!startDate || !endDate) {
 setStatus('Please fill both start and end dates (YYYY-MM-DD).');
 return;
@@ -6980,8 +7278,35 @@ return;
 setStatus('Assembling forcing data…');
 try {
 var manualParameters = readVegetationParameters();
+validateWDRVI(mergeParams(manualParameters,{faparMethod:UI.faparSelector.getValue(),fiparMethod:UI.fiparSelector.getValue()}));
 manualParameters.calibrateAnnualFAPAR=UI.annualFAPARFit.getValue();
 manualParameters.fgreenSource=UI.fgreenSource.getValue();
+manualParameters.annualKNDVIGPP=UI.annualKNDVIGPP.getValue();
+manualParameters.gppKNDSmoothPasses=Number(UI.gppKNDSmoothPasses.getValue());
+manualParameters.gppKNDSmoothDays=Number(UI.gppKNDSmoothDays.getValue());
+var gp=manualParameters.gppKNDSmoothPasses, gw=manualParameters.gppKNDSmoothDays;
+if(manualParameters.annualKNDVIGPP&&(!isFinite(gp)||gp<0||gp%1!==0||!isFinite(gw)||gw<1||gw%2!==1))
+throw new Error('Annual kNDVI GPP requires nonnegative whole iterations and a positive odd window.');
+var peakIterations=(UI.localPeakIterations.getValue()||'').trim();
+manualParameters.localPeakSmoothingIterations=peakIterations?Number(peakIterations):ACCLIM_PARAMS.localPeakSmoothingIterations;
+if(manualParameters.fgreenSource==='FAPAR_LOCAL_PEAKS'&&
+(!isFinite(manualParameters.localPeakSmoothingIterations)||Math.floor(manualParameters.localPeakSmoothingIterations)!==manualParameters.localPeakSmoothingIterations||manualParameters.localPeakSmoothingIterations<0||manualParameters.localPeakSmoothingIterations>9007199254740991))
+throw new Error('Local peaks smoothing iterations must be a nonnegative whole number.');
+var peakWindow=(UI.localPeakWindowDays.getValue()||'').trim();
+manualParameters.localPeakWindowDays=peakWindow?Number(peakWindow):ACCLIM_PARAMS.localPeakWindowDays;
+var windowDays=manualParameters.localPeakWindowDays;
+if(manualParameters.fgreenSource==='FAPAR_LOCAL_PEAKS'&&
+(!isFinite(windowDays)||windowDays<1||windowDays%2!==1))
+throw new Error('Local peaks smoothing window must be a positive odd number of days.');
+manualParameters.localPeakValleyMode=UI.localPeakValleyMode.getValue();
+var useRelativeDepth=manualParameters.localPeakValleyMode==='RELATIVE';
+var valleyField=useRelativeDepth?UI.localPeakRelativeDepth:UI.localPeakMinValleyDepth;
+var valleyKey=useRelativeDepth?'localPeakRelativeDepth':'localPeakMinValleyDepth';
+var valleyText=(valleyField.getValue()||'').trim();
+var valleyDepth=valleyText?Number(valleyText):ACCLIM_PARAMS[valleyKey];
+if(manualParameters.fgreenSource==='FAPAR_LOCAL_PEAKS'&&(!isFinite(valleyDepth)||valleyDepth<0||valleyDepth>1))
+throw new Error('The selected local peaks valley depth must be between 0 and 1.');
+manualParameters[valleyKey]=valleyDepth;
 manualParameters.faparExponentMode=UI.useDynamicFAPARExponent.getValue()?'ONE_PLUS_NDVI':'FIXED';
 if(manualParameters.calibrateAnnualFAPAR&&UI.sharedFPAR.getValue())throw new Error('Annual FAPAR calibration requires separate FAPAR/FIPAR. Clear Use FAPAR for both photosynthesis and water fluxes.');
 manualParameters.rnMethod = UI.rnSelector.getValue();
@@ -6991,9 +7316,12 @@ if(manualParameters.rnMethod==='NEON_RAV' && (!neonEnergy || !neonEnergy.transpi
 throw new Error('Import a current NEON summary with matched H, T and E in the selected dates.');
 if(runTower&&runTower.transpirationVariable&&manualParameters.rnMethod==='TOWER_FLUX')throw new Error('For NEON, select isothermal Rn or NEON H + T + E.');
 if (manualParameters.rnMethod === 'TOWER_FLUX' && !UI.useTowerWeather.getValue()) throw new Error('Enable Use Tower Weather Data for tower-flux Rn.');
-if(needsKNDVISigma(UI.faparSelector.getValue())||usesFixedKNDVIFIPAR(UI.fiparSelector.getValue())){
+if(manualParameters.annualKNDVIGPP||needsKNDVISigma(UI.faparSelector.getValue())||usesFixedKNDVIFIPAR(UI.fiparSelector.getValue())){
+manualParameters.kndviSigmaMode=UI.kndviSigmaMode.getValue();
+if(manualParameters.kndviSigmaMode==='MANUAL'){
 manualParameters.kndvi_sigma=Number(UI.kndviSigma.getValue());
 if(!(isFinite(manualParameters.kndvi_sigma)&&manualParameters.kndvi_sigma>0))throw new Error('kNDVI sigma must be finite and positive.');
+}
 }
 if (carbonDateMillis(endDate) < carbonDateMillis(startDate))
 throw new Error('End date must be on or after start date.');
@@ -7015,7 +7343,7 @@ setStatus('Location error: ' + locationError);
 return;
 }
 try {
-var runDataConfig={includeCarbonProducts:UI.includeCarbonProducts.getValue(),includeColorDiagnostics:UI.includeColorDiagnostics.getValue(),kndviRefStart:UI.kndviRefStart.getValue().trim(),kndviRefEnd:UI.kndviRefEnd.getValue().trim(),kndviRadiusKm:Number(UI.kndviRadius.getValue()),rtObjective:UI.rtObjective.getValue(),rtCoverTolerance:UI.rtCoverTolerance.getValue().trim()===''?NaN:Number(UI.rtCoverTolerance.getValue()),rtDiffuse:UI.rtDiffuse.getValue().trim()===''?NaN:Number(UI.rtDiffuse.getValue()),rtBoxKm:Number(UI.rtBoxKm.getValue()),refreshInputs:!UI.reuseInputs.getValue(),timestep:UI.timestepSelector.getValue(),weatherPlan:UI._runWeatherPlan,neonEnergy:neonEnergy,weatherSource:UI.weatherSelector.getValue(),satelliteSource:UI.satelliteSelector.getValue()};
+var runDataConfig={includeCarbonProducts:UI.includeCarbonProducts.getValue(),includeColorDiagnostics:UI.includeColorDiagnostics.getValue(),kndviRefStart:(UI.kndviRefStart.getValue()||'').trim(),kndviRefEnd:(UI.kndviRefEnd.getValue()||'').trim(),kndviRadiusKm:Number(UI.kndviRadius.getValue()),rtObjective:UI.rtObjective.getValue(),rtCoverTolerance:(UI.rtCoverTolerance.getValue()||'').trim()===''?NaN:Number(UI.rtCoverTolerance.getValue()),rtDiffuse:(UI.rtDiffuse.getValue()||'').trim()===''?NaN:Number(UI.rtDiffuse.getValue()),rtBoxKm:Number(UI.rtBoxKm.getValue()),refreshInputs:!UI.reuseInputs.getValue(),timestep:UI.timestepSelector.getValue(),weatherPlan:UI._runWeatherPlan,neonEnergy:neonEnergy,weatherSource:UI.weatherSelector.getValue(),satelliteSource:UI.satelliteSelector.getValue()};
 var faparSelection=UI.faparSelector.getValue();
 var annualGEFAPAR=faparSelection==='FIPAR_ANNUAL_GE';
 var runInputSettings=mergeParams(runDataConfig,{});
@@ -7051,6 +7379,7 @@ runDataConfig.returnRows=true;
 runForGeometryAsync(geom, startDate, endDate, requestedParams, runDataConfig, function(modelRows,modelError,settings) {
 if(runRequestId!==UI._requestId)return;
 if(modelError){
+finishRunTiming();
 var message='Model error: '+(modelError.message || modelError);
 recordRunSettingsFailure(message);
 UI.runButton.setDisabled(false);
@@ -7058,9 +7387,10 @@ setStatus(message);
 return;
 }
 try {
-var output=carbonRowsToFC(modelRows);
+runTimingStage('Initial result charts');
+var output;
 UI._lastOutput = modelRows;
-UI._lastRun = {timestep:runDataConfig.timestep,start: startDate, end: endDate, site: regionName, regionName: regionName, weatherSource:runDataConfig.weatherPlan?'tower':runDataConfig.weatherSource,satelliteSource:runDataConfig.satelliteSource,southern:runDataConfig.southern};
+UI._lastRun = {timestep:runDataConfig.timestep,start: startDate, end: endDate, site: regionName, regionName: regionName, weatherSource:runDataConfig.weatherPlan?'tower':runDataConfig.weatherSource,satelliteSource:runDataConfig.satelliteSource,southern:runDataConfig.southern,longitude:runDataConfig.longitude,siteId:runTower&&runTower.site||regionName};
 setRunSettingsSnapshot(mergeParams(settings,{inputs:runInputSettings,outcome:{status:'completed'}}));
 var towerSiteName = runTower && String(runTower.site || '').trim();
 if (towerSiteName) regionName = 'Tower: ' + towerSiteName + ' — ' + regionName;
@@ -7070,11 +7400,11 @@ if (UI.map) UI.map.centerObject(geom);
 setStatus('Building chart (server-side)...');
 var conductanceChart;
 var chartCache = {rows: null, ready: [], refresh: []};
-var c4Chart = function(rows,monthlyRows) {
+var c4Chart = function(rows,monthlyRows,chartFeatures,climateMonths) {
 chartCache.monthlyRows=monthlyRows;
 chartCache.rows = rows;
-output = carbonRowsToFC(rows);
-addRemainingDiagnosticCharts();
+output=chartFeatures;
+addRemainingDiagnosticCharts(climateMonths);
 if (UI._lastRun.timestep === 'monthly') {
 addResultChart(ui.Chart.feature.byFeature(output, 'date', ['satellite_missing_pct'])
 .setOptions({
@@ -7118,13 +7448,13 @@ if(hasPredicted)reflectanceChoices=reflectanceChoices.concat([
 ]);
 addOptionalSeriesChart(chartCache, ['FIPAR', 'FAPAR', 'C4frac', 'NDVI', 'EVI2', 'LAI', 'GE', annualGEFAPAR?'FAPAR_GEprime':'GE_normalized', 'fge', 'NIRv']
 .concat(hasSoilReflectance?['rt_soil_red','rt_soil_nir','rt_soil_ndvi','rt_soil_evi2']:[])
-.concat(hasPredicted?['rt_obs_red','rt_obs_nir','rt_pred_red','rt_pred_nir','rt_obs_ndvi','rt_pred_ndvi','rt_obs_evi2','rt_pred_evi2']:['red','nir']).concat(['fgreen_fapar','fgreen_fipar','NGE','GCC_prime','FIPAR_energy','kNDVI','fgreen_for','fgreen_bac']),
+.concat(hasPredicted?['rt_obs_red','rt_obs_nir','rt_pred_red','rt_pred_nir','rt_obs_ndvi','rt_pred_ndvi','rt_obs_evi2','rt_pred_evi2']:['red','nir']).concat(['fgreen_fapar','fgreen_fipar','NGE','GCC_prime','FIPAR_energy','kNDVI','fgreen_for','fgreen_bac','albedo_red_nir']),
 ['FIPAR (selected method)', 'FAPAR (used for GPP)', 'C4 fraction', 'NDVI', 'EVI2', 'Green LAI', 'GE', annualGEFAPAR?'GE′ (annual)':'GE′', 'fge', 'NIRv']
 .concat(hasSoilReflectance?['Soil red (PROSAIL)','Soil NIR (PROSAIL)','Soil NDVI (PROSAIL)','Soil EVI2 (PROSAIL)']:[])
-.concat(hasPredicted?['Obs red (MYD09A1)','Obs NIR (MYD09A1)','Pred red (PROSAIL)','Pred NIR (PROSAIL)','Obs NDVI (MYD09A1)','Pred NDVI (PROSAIL)','Obs EVI2 (MYD09A1)','Pred EVI2 (PROSAIL)']:['Obs red','Obs NIR']).concat(['fgreen FAPAR','fgreen FIPAR','NGE','GCC′','FIPAR for energy partition','kNDVI','fgreen_for','fgreen_bac']),
+.concat(hasPredicted?['Obs red (MYD09A1)','Obs NIR (MYD09A1)','Pred red (PROSAIL)','Pred NIR (PROSAIL)','Obs NDVI (MYD09A1)','Pred NDVI (PROSAIL)','Obs EVI2 (MYD09A1)','Pred EVI2 (PROSAIL)']:['Obs red','Obs NIR']).concat(['fgreen FAPAR','fgreen FIPAR','NGE','GCC′','FIPAR for energy partition','kNDVI','fgreen_for','fgreen_bac','Albedo (red + NIR)/2']),
 ['#D55E00', '#000000', '#1976D2', '#2E7D32', '#8E24AA', '#EF6C00', '#00838F', '#795548', '#D81B60', '#43A047']
 .concat(hasSoilReflectance?['#A51C30','#6042A6','#2E7D32','#EF6C00']:[])
-.concat(hasPredicted?['#A51C30','#6042A6','#D55E00','#1976D2','#2E7D32','#8E24AA','#2E7D32','#8E24AA']:['#A51C30','#6042A6']).concat(['#00796B','#5D4037','#33691E','#009688','#6A1B9A','#3949AB','#0072B2','#D55E00']), [3, 4, 5, 6, 7, 8, 9], {
+.concat(hasPredicted?['#A51C30','#6042A6','#D55E00','#1976D2','#2E7D32','#8E24AA','#2E7D32','#8E24AA']:['#A51C30','#6042A6']).concat(['#00796B','#5D4037','#33691E','#009688','#6A1B9A','#3949AB','#0072B2','#D55E00','#455A64']), [3, 4, 5, 6, 7, 8, 9], {
 series: {0: {color: '#D55E00'}, 1: {color: '#000000', lineDashStyle: [6, 4]},
 2: {color: '#1976D2', lineDashStyle: [6, 4]},
 3: {color: '#2E7D32'}, 4: {color: '#8E24AA'},
@@ -7144,7 +7474,8 @@ lineWidth: 1.2, pointSize: 0
 {label:'Add FIPAR for energy partition',indices:[reflectanceStart+(hasPredicted?12:6)]},
 {label:'Add kNDVI',indices:[reflectanceStart+(hasPredicted?13:7)]},
 {label:'Add fgreen_for',indices:[reflectanceStart+(hasPredicted?14:8)]},
-{label:'Add fgreen_bac',indices:[reflectanceStart+(hasPredicted?15:9)]}]));
+{label:'Add fgreen_bac',indices:[reflectanceStart+(hasPredicted?15:9)]},
+{label:'Add albedo',indices:[reflectanceStart+(hasPredicted?16:10)]}]));
 };
 var autoTowerFluxes=!!runDataConfig.weatherPlan;
 var extraTower=runTower && runTower.secondVariable;
@@ -7195,7 +7526,7 @@ addTowerComparison(chartCache,'ET_mm_day','TowerLE_mm_day','ET','mm/day',regionN
 if(neonET)addTowerComparison(chartCache,'T_mm_day','NEON_T_mm_day','Transpiration','mm/day',regionName);
 if(runTower.transpirationVariable)addObservedAlphaChart(chartCache,startDate,endDate,runDataConfig.timestep,regionName);
 }
-function addRemainingDiagnosticCharts() {
+function addRemainingDiagnosticCharts(climateMonths) {
 conductanceChart = ui.Chart.feature.byFeature(output, 'date', ['gs', 'rs'])
 .setSeriesNames(['gs', 'rs'])
 .setOptions({title: regionChartTitle('Canopy Stomatal Conductance', regionName), chartArea: {top: 80},
@@ -7225,14 +7556,14 @@ series: {6: {color: '#000000', lineWidth: 0, pointSize: 3, pointShape: 'circle'}
 title: regionChartTitle('Surface, Canopy & Soil Temperatures', regionName), chartArea: {top: 80},
 hAxis: {title: 'Date'}, vAxis: {title: 'Temperature (°C)'}, lineWidth: 1.5, pointSize: 0
 });
-addChartNote(ui.Label(annualClimateNote(aggregateModelMonths(chartCache.rows), startDate, endDate, 'Tdaily',chartCache.rows.some(function(r){return r.latitude<0;}))));
+addChartNote(ui.Label(annualClimateNote(climateMonths, startDate, endDate, 'Tdaily',chartCache.rows.some(function(r){return r.latitude<0;}))));
 loadThermalComparisons(chartCache, geom, startDate, endDate, runRequestId);
 }
 UI.resultsPanel.style().set({shown: true});
 UI.resultsOverlay.setExpanded(true);
 setStatus(runDataConfig.includeCarbonProducts?'Calculating daily carbon totals and loading annual RAP cover...':'Preparing model charts and soil diagnostics...');
 loadCarbonProducts(modelRows, geom, startDate, endDate, runRequestId, regionName, c4Chart,runDataConfig.includeCarbonProducts);
-} catch(renderError){UI.runButton.setDisabled(false);setStatus('Chart error: '+renderError.message);}
+} catch(renderError){finishRunTiming();UI.runButton.setDisabled(false);setStatus('Chart error: '+renderError.message);}
 });
 } catch (runError) {
 UI.runButton.setDisabled(false);
@@ -7336,13 +7667,22 @@ var MODEL_CSV_COLUMNS = [
 'weather_expected_intervals', 'weather_fill_fields', 'weather_fill_source', 'weather_gapfill_provenance',
 'weather_missing_day_pct', 'weather_missing_pct', 'weather_scale_m', 'weather_source',
 'weather_source_cadence', 'weather_source_missing_pct', 'weather_status', 'weather_temporal_method',
-'weather_temporally_allocated_pct', 'WUE', 'WUE_units', 'year', 'zC3', 'zMet'
+'weather_temporally_allocated_pct', 'WUE', 'WUE_units', 'year', 'zC3', 'zMet', 'fgreen_for', 'fgreen_bac', 'local_peak_fapar_interpolated', 'local_peak_fapar_smoothed',
+'GPP_physiology', 'GPP_kNDVI', 'GPP_kNDVImax', 'GPP_kNDVI_peak_date'
 ];
-function modelCsvTable(rows, run, cadence) {
+var OFFLINE_INPUT_CSV_COLUMNS = [
+'site_id','date','latitude','longitude','millis','doy','daylength','period_seconds','daylight_seconds',
+'Tmin','Tmax','Tdaily','Tday','ea','Pdaily','SWRdaily','precip','red','nir','NDVI','EVI2','ca_daily',
+'input_ready','weather_source','sand_0_30cm_pct'
+];
+function modelCsvTable(rows, run, cadence, offlineInputs) {
 var metadata={export_site:run.site,export_start:run.start,export_end:run.end,
 export_weather_source:run.weatherSource,export_satellite_source:run.satelliteSource};
-var columns=MODEL_CSV_COLUMNS;
-if(cadence==='16day'){
+var columns=offlineInputs?OFFLINE_INPUT_CSV_COLUMNS:MODEL_CSV_COLUMNS;
+if(offlineInputs){
+metadata.site_id=run.siteId||run.site;
+metadata.longitude=run.longitude;
+} else if(cadence==='16day'){
 var fields=mergeParams(metadata,{});
 rows.forEach(function(row){Object.keys(row).forEach(function(key){fields[key]=true;});});
 columns=Object.keys(fields).sort();
@@ -7351,20 +7691,24 @@ return {
 cols:columns.map(function(key){return {id:key,label:key,type:'string'};}),
 rows:rows.slice().sort(function(a,b){return String(a.date).localeCompare(String(b.date));}).map(function(row){
 return {c:columns.map(function(key){
-var value=Object.prototype.hasOwnProperty.call(metadata,key)?metadata[key]:row[key];
+var value=key==='input_ready'&&offlineInputs?(Number(row.model_valid)===1?1:0):Object.prototype.hasOwnProperty.call(metadata,key)?metadata[key]:row[key];
 return {v:value==null||typeof value==='number'&&!isFinite(value)?'':String(value)};
 })};
 })
 };
 }
-function prepareCsvDownload(rows, cadence) {
+function prepareCsvDownload(rows, cadence, offlineInputs) {
 var run=UI._lastRun;
 UI.csvExportPreview.clear();
 try {
 var name=('acclim_'+run.site+'_'+cadence+'_'+run.start+'_to_'+run.end).replace(/[^A-Za-z0-9_-]/g,'_');
-var chart=ui.Chart(modelCsvTable(rows,run,cadence),'Table',
+if(offlineInputs)name+='_inputs';
+var chart=ui.Chart(modelCsvTable(rows,run,cadence,offlineInputs),'Table',
 {title:name,page:'enable',pageSize:5,sort:'disable',allowHtml:false});
 UI.csvExportPreview.add(ui.Label('Open the table in a new tab using its upper-right icon, then click Download CSV. The export includes every row.'));
+if(offlineInputs)UI.csvExportPreview.add(ui.Label(cadence==='daily'?
+'Daily red and NIR use linear gap filling, nearest values at the edges, and 20 passes of a centered 3-day mean. NDVI and EVI2 use the smoothed reflectance.':
+'Select Daily and rerun to load these inputs into the current offline dashboard.'));
 UI.csvExportPreview.add(chart);
 setStatus('Ready to export '+rows.length+' '+cadence+' rows.');
 } catch(error) {
@@ -7408,7 +7752,13 @@ setRunSettingsSnapshot(mergeParams(UI._lastRunSettings,{outcome:{status:'failed'
 function onExportRunSettings() {
 var settings=UI._lastRunSettings;
 if (!settings) return;
-var request=UI._requestId, rows=settings.fitRows.slice();
+var request=UI._requestId, rows=settings.fitRows.slice(), timer=UI._runTiming;
+if(timer&&timer.request===request){
+timer.stages.forEach(function(stage,i){
+rows.push({section:'timing',setting:(i+1)+' '+stage.name,date:'',value:stage.seconds});
+});
+if(timer.total!==undefined)rows.push({section:'timing',setting:'Total seconds',date:'',value:timer.total});
+}
 ['inputs','configured','applied','outcome'].forEach(function(section) {
 Object.keys(settings[section]).sort().forEach(function(key) {
 var value=settings[section][key];
@@ -7443,12 +7793,37 @@ var rows = cadence === 'daily' ? UI._lastDaily : UI._last16day;
 if (!rows || !UI._lastRun) { setStatus('Run the model and wait for carbon products before exporting.'); return; }
 prepareCsvDownload(rows, cadence);
 }
+function dailyOfflineReflectance(rows) {
+var ordered=rows.slice().sort(function(a,b){return a.date.localeCompare(b.date);});
+var paired=ordered.filter(function(r){return carbonFinite(r.red)&&carbonFinite(r.nir);});
+if(!paired.length)return ordered;
+var start=carbonDateMillis(ordered[0].date), end=carbonDateMillis(ordered[ordered.length-1].date);
+function smoothBand(band){
+var anchors=paired.map(function(r){return {time:carbonDateMillis(r.date),value:r[band]};});
+return smoothDailyCurve(anchors,start,end,20,3).smoothed;
+}
+var red=smoothBand('red'),nir=smoothBand('nir');
+return ordered.map(function(row){
+var r=mergeParams(row,{}),i=(carbonDateMillis(r.date)-start)/86400000;
+r.red=red[i];r.nir=nir[i];
+var sum=r.nir+r.red,denominator=r.nir+2.4*r.red+1;
+r.NDVI=sum>0?(r.nir-r.red)/sum:null;
+r.EVI2=denominator>0?Math.max(0,Math.min(1,2.5*(r.nir-r.red)/denominator)):null;
+if(!carbonFinite(r.Tday)&&carbonFinite(r.Tmin)&&carbonFinite(r.Tmax))r.Tday=.75*r.Tmax+.25*r.Tmin;
+r.model_valid=r.period_seconds===86400&&r.daylight_seconds>0&&r.daylight_seconds<=86400&&
+OFFLINE_INPUT_CSV_COLUMNS.filter(function(key){return !/^(site_id|date|longitude|precip|input_ready|weather_source|sand_0_30cm_pct)$/.test(key);})
+.every(function(key){return carbonFinite(r[key]);})?1:0;
+return r;
+});
+}
 function onExportCsv() {
 if (!UI._lastOutput || !UI._lastRun || !UI._monthlyExportReady) {
 setStatus('Run the model and wait for results before exporting.');
 return;
 }
-prepareCsvDownload(UI._lastOutput, UI._lastRun.timestep||'monthly');
+var cadence=UI._lastRun.timestep||'monthly';
+var rows=cadence==='daily'?dailyOfflineReflectance(UI._lastOutput):UI._lastOutput;
+prepareCsvDownload(rows,cadence,true);
 }
 UI.map = ui.Map();
 UI.map.setOptions('SATELLITE');
