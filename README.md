@@ -4,6 +4,12 @@
 
 ACCLIM is a calibration-free model of dynamic leaf physiological acclimation and soil physical accommodation that estimates how much carbon an ecosystem takes up through photosynthesis and how much water is lost to the atmosphere. It combines satellite observations of vegetation with weather to diagnose photosynthetic capacity and maximum transpiration based on sunlight capture by green leaf area, and how incoming light and available energy are shared between the canopy and soil. Developed by Kevin Tu.
 
+The core idea is that the canopy carries a record of acclimation without needing traditional stress functions for temperature, VPD and soil moisture. These multipliers describe conditions the plant experiences, but green-canopy radiation capture describes how the plant has responded. If we measure that response well enough, it can carry the seasonal signal that remote sensing models would otherwise have to approximate with separate stress multipliers.
+
+Recent results with the more general form of kNDVI supports this hypothesis. At several sites, fixed-sigma kNDVI nearly reproduces the result from ACCLIM's green-canopy radiation capture using scaled EVI2 × fabs × fgreen. That suggests the separate greenness multiplier may be compensating for how scaled EVI2 represents the canopy signal. Tonzi’s late-summer dry-down is where that explanation still needs to account for the difference. Solar-induced chlorophyll fluorescence (SIF) may offer another advancement to investigate this. While kNDVI reshapes the reflectance signal, SIF also carries information about how absorbed light is used, because it depends on absorbed radiation, fluorescence yield, and how much fluorescence escapes the canopy.
+
+This gives the hypothesis a testable prediction: as the observation of canopy status improves, explicit stress multipliers should add less predictive skill at acclimation timescales.
+
 ## How the model works
 
 1. **Bring the satellite and weather records onto the same dates.** Choose a site or area, a date range, and a daily, weekly, or monthly timestep. The app aligns satellite reflectance and vegetation indices with gridded or tower weather. It derives daytime light, temperature, and atmospheric drying demand. Running averages of these drivers give the physiological calculation a memory of recent conditions, with a separate timescale for the humidity-based soil-moisture estimate.
